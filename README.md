@@ -1,5 +1,10 @@
 # hermes-cron
 
+[![Hermes Agent: Plugin](https://img.shields.io/badge/Hermes%20Agent-Plugin-purple)](https://github.com/NousResearch/hermes-agent)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Hermes: v0.21.5+](https://img.shields.io/badge/Hermes-v0.21.5%2B-green)](#compatibility)
+[![Tests](https://github.com/itpartypattaya/hermes-cron/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/itpartypattaya/hermes-cron/actions/workflows/tests.yml)
+
 ![hermes-cron — safe cron jobs for Hermes Agent](docs/banner.png)
 
 A skill that teaches [Hermes Agent](https://github.com/NousResearch/hermes-agent) to run its cron
