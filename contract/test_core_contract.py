@@ -29,7 +29,10 @@ FAIL_ERROR = "disk check failed"
 
 
 def environment(home):
-    env = dict(os.environ, HERMES_HOME=str(home), PYTHONIOENCODING="utf-8", NO_COLOR="1")
+    # Without the switch the core fetches a Python of its own while the test runs, and from then on refuses to run
+    # scripts: this install has no dependency environment beside it, as a real one does.
+    env = dict(os.environ, HERMES_HOME=str(home), PYTHONIOENCODING="utf-8", NO_COLOR="1",
+               HERMES_DISABLE_LAZY_INSTALLS="1")
     env.pop("HERMES_SESSION_KEY", None)
     return env
 
