@@ -71,8 +71,8 @@ hermes plugins install itpartypattaya/hermes-cron --no-enable
 hermes plugins enable hermes-cron
 ```
 
-Plugin skills are read-only and namespaced. They are not listed in the system prompt; the agent finds
-them through `skills_list` and loads them with `skill_view`.
+Plugin skills are read-only and namespaced: the agent sees this one as `hermes-cron:hermes-cron` in its skill list
+and loads it with `skill_view`.
 
 **3. Manually**
 
@@ -201,7 +201,7 @@ errors are JSON too. `0` does not say that a result was delivered: for that read
 
 ## Compatibility
 
-Hermes Agent 0.21.5 or newer, checked against the source of 1.0.8. The doctor needs Python 3.9+ and is tested on
+Hermes Agent 0.21.5 or newer, checked against the source of 1.1.0. The doctor needs Python 3.9+ and is tested on
 Linux and Windows.
 
 - `in 30m` is one-shot; `30m` and `every 30m` repeat; `every monday 9am` and `weekdays at 9am` become
@@ -226,7 +226,10 @@ Linux and Windows.
   the doctor shows it that way;
 - since 1.0.0 a refused delivery opens an incident that only a delivered message closes, and a `bot-chat`
   output is parked also when its target is busy;
-- since 1.0.8 `jitter_seconds` starts a cron slot up to an hour late on purpose.
+- since 1.0.8 `jitter_seconds` starts a cron slot up to an hour late on purpose;
+- since 1.1.0 a job the agent creates, changes or resumes may need the person's answer on a card first. The skill
+  tells the agent how to read a proposed or declined job and not to go around the card through the CLI;
+- since 1.1.0 a job the agent creates without naming toolsets, and that only messages the person, gets read-only tools.
 
 On an older Hermes, check flags with `hermes cron create --help` before following the examples.
 

@@ -1,10 +1,10 @@
 ---
 name: hermes-cron
 description: Create, change, pause and debug Hermes cron jobs.
-version: 1.5.5
+version: 1.6.0
 author: "Anton Vaskov (itpartypattaya), https://t.me/passone"
 license: MIT
-compatibility: Hermes Agent >= 0.21.5 (checked against 1.0.8)
+compatibility: Hermes Agent >= 0.21.5 (checked against 1.1.0)
 allowed-tools: cronjob_manage terminal read_file
 tags: [cron, scheduler, reminders, watchdogs, ops]
 ---
@@ -27,7 +27,8 @@ layers or delivery policies of a particular installation — keep those in a sep
 
 - The `cronjob_manage` tool (old name `cronjob`; the toolset is `cronjob`) or the `hermes cron` CLI
   through `terminal`. The tool is loaded on demand: if it is not in your tool list, find it with
-  `tool_search` before falling back to the CLI.
+  `tool_search` before falling back to the CLI. The CLI shows no consent card, so never use it to get
+  around one (see Consent).
 - A running gateway: the scheduler ticks inside it once a minute.
 - Python 3 for the bundled read-only doctor. No network access, no API keys.
 
@@ -91,6 +92,32 @@ cursors (key up to 128 characters, 16 KB per value, 64 KB per job; an oversized 
 saves nothing) that are injected into the prompt. There is no notepad tool: a run writes it through
 `terminal`.
 
+## Consent (Hermes 1.1.0+)
+
+When you create, change or resume a job with `cronjob_manage`, Hermes may show the person a card first.
+What it asks depends on the job as it will be saved, not on what you say about it:
+
+| The job or change | What happens |
+| --- | --- |
+| The person asked for it this turn; it only messages them, has read-only tools, no script, no pinned model | a review model compares the request with the job; normally saved without a card |
+| You suggested it, or the review did not approve it; the same limits | one card for all such jobs, after your reply |
+| It posts elsewhere, runs a script (`script`, `no_agent`, a monitor script), or has any other tool, MCP servers included: a named list without `no_mcp` has them | its own card every time |
+| `update` of what runs, when, or who sees it; `resume` of a paused job | "Change this job?" card every time |
+| `pause`, `run`, `remove`, a new name | no card |
+
+Read the answer before you say anything is scheduled:
+
+- `proposed: true` — **not saved yet**, although `success` is `true`. Say what you suggested, not that it is
+  scheduled; the person's choice reaches you with their next message.
+- `declined: true` — nothing was saved. Say so in one line and stop: no retry, no `hermes cron create` through
+  `terminal`, no edit of `jobs.json`. Offer it again only if the person asks.
+- `tell_user` — saved without a card. Pass that line on, with its undo command if it has one.
+
+Before you call the tool, tell the person that a card will come and why, for example because the job runs a script.
+Yolo and `approvals.mode: off` do not remove the cards. `cron.proactive: false` does not either: it only
+stops you from proposing jobs on your own. Where nobody can answer (`hermes chat -q`, the API server, kanban
+workers), jobs are saved at once.
+
 ## Procedure
 
 1. Run the doctor. A list without `--all` hides disabled jobs (paused ones are shown, marked
@@ -105,16 +132,25 @@ saves nothing) that are injected into the prompt. There is no notepad tool: a ru
    several targets separated by commas. Since 0.23.6 the default for an agent job created in a Desktop or
    Web chat (not Bot Chat) is `inbox`: the run waits unread in the app's Inbox, nothing is sent to a
    messenger. Route failure notices with `failure_deliver`.
-6. Give only the `enabled_toolsets` the job needs; omit the field for the default set — `[]` means
-   no tools at all. Leave the model unpinned unless the user asks.
-7. After the change, read the job back and run the doctor with `--job <id>`. For a script job, run
-   the script once on its own with safe input; for a watchdog, test both silence and the alert.
+6. Give the job only the `enabled_toolsets` it needs. On 1.1.0+ omit the field for a job that only messages the
+   person and at most looks things up: it gets a read-only set (`web`, `search`, `x_search`, `vision`,
+   `session_search`, as far as the cron platform has them; no MCP servers). In every other case name the
+   complete list, `terminal`, `file` or `browser` included, and add `no_mcp` unless the job needs MCP servers:
+   a list without it also brings every enabled MCP server, unless it names some. `[]` means no tools at all.
+   Leave the model unpinned unless the user asks.
+7. After the change, read the job back and run the doctor with `--job <id>` (a `proposed` job has no
+   id yet). For a script job, run the script once on its own with safe input; for a watchdog, test both silence and the alert.
    `hermes cron run <id>` exits with `1` when that run ran in place and failed (0.22.4+).
 8. Report the observed fact: what changed, when it runs next and where the result will go.
 
 ## Pitfalls
 
-- **Tool success is not delivery.** `success` means the record changed. Read it back.
+- **Tool success is not delivery.** `success` means the record changed, or, with `proposed: true`, not even
+  that. Read it back.
+- **A new job cannot do its work.** The run says it has no terminal, files or browser: since 1.1.0 a job
+  that you create without naming toolsets, and that only messages the person, is read-only. The doctor with
+  `--job <id>` shows `tools:`. `update` replaces the list, so send all of it: the toolsets the job has, `no_mcp`
+  included, plus the missing one.
 - **A bare duration repeats.** `30m` is an interval; a one-off delay needs `in 30m`.
 - **Half-pause.** A job runs only if `enabled=true` and it has no pause marker (`state=paused` or
   `paused_at`). `enabled=true` plus a marker never fires, yet `cron list` shows it as scheduled.
@@ -133,8 +169,8 @@ saves nothing) that are injected into the prompt. There is no notepad tool: a ru
   `hermes model` and does not use the global fallback chain; unpinned jobs follow `cron.model`, if set,
   otherwise the main model.
 - **An empty toolset list is a zero-tool job.** Since 0.21.6 `enabled_toolsets: []` keeps the agent
-  without any tools; it no longer clears the restriction. Omitting the field gives the default set
-  only on create; on update it keeps the current list. Neither the tool nor the CLI removes it, and since
+  without any tools; it no longer clears the restriction. Omitting the field on update keeps the current
+  list. Neither the tool nor the CLI removes it, and since
   0.23.2 the web dashboard keeps a stored `[]` too (it still clears a non-empty list): recreate the job.
 - **Monitor output must be stable.** A timestamp in the output makes every tick look changed. The
   first tick always wakes the agent. `monitor` cannot be combined with `no_agent`. Since 0.23.2 a
