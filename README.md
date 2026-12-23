@@ -81,6 +81,12 @@ git clone https://github.com/itpartypattaya/hermes-cron.git
 cp -r hermes-cron/skills/hermes-cron ~/.hermes/skills/
 ```
 
+On Windows the Hermes home is `%LOCALAPPDATA%\hermes`:
+
+```powershell
+Copy-Item -Recurse hermes-cron\skills\hermes-cron "$env:LOCALAPPDATA\hermes\skills\"
+```
+
 ## Use it
 
 Ask the agent in plain words; the skill covers the rest.
@@ -101,6 +107,15 @@ python3 ~/.hermes/skills/hermes-cron/scripts/cron-doctor.py --no-builtin # skip 
 python3 ~/.hermes/skills/hermes-cron/scripts/cron-doctor.py --profile work # jobs of a named profile
 ```
 
+On Windows:
+
+```powershell
+py -3 "$env:LOCALAPPDATA\hermes\skills\hermes-cron\scripts\cron-doctor.py"
+```
+
+The doctor looks where Hermes does: in `HERMES_HOME`, or without it in `~/.hermes`, on Windows in
+`%LOCALAPPDATA%\hermes` (plus `HERMES_DATA_DIR_SUFFIX`, if set).
+
 Inside the skill the path is `"${HERMES_SKILL_DIR}/scripts/cron-doctor.py"`, so it works wherever the
 skill is installed. The doctor runs the built-in `hermes cron doctor` when the CLI is found (`PATH`,
 `~/.local/bin` or `HERMES_BIN`) and adds what it does not check:
@@ -109,12 +124,18 @@ skill is installed. The doctor runs the built-in `hermes cron doctor` when the C
   failed tick (`ticker_last_error`);
 - a one-line count of jobs by state (`summary` in `--json`);
 - disabled, paused and half-paused jobs — the built-in check looks at active jobs only;
-- duplicate ids, malformed entries, unknown schedule kinds, `no_agent` without a script, failure streaks;
+- duplicate ids, malformed entries, unknown schedule kinds, a schedule without its expression, interval or
+  time, `no_agent` without a script, failure streaks;
+- a finished one-shot whose run failed or was not delivered: a finding for a day after the run, and with
+  `--job` at any time. Hermes keeps it as `completed`, which the built-in check passes over;
+- `last_status=delivery_failed` without a recorded reason, which the built-in check does not report;
 - the delivery outcome of each job's latest completed run and open failure incidents from
-  `executions.db` (ordered by the real instant, not by timestamp text);
-- the same error in three or more jobs within 24 hours, reported once as a scheduler or host fault
-  (`shared_failures` in `--json`). Per-job fields hide it: they reset on the next good run, and a
-  failed dispatch may open no incident at all. Run ids, timestamps, measured durations and PIDs are
+  `executions.db` (ordered by the real instant, not by timestamp text); an open incident of a removed job is
+  a note;
+- the same error in three or more jobs within 24 hours, reported once (`shared_failures` in `--json`). It is
+  called a fault of the scheduler or its host only when the error names them, as a failed dispatch or a full
+  disk does; otherwise the doctor says that a common cause is possible. Per-job fields hide it: they reset on
+  the next good run, and a failed dispatch may open no incident at all. Run ids, timestamps, measured durations and PIDs are
   masked before grouping; interruptions by a gateway restart are not counted;
 - pinned models and thread-less delivery into chats that use threads;
 - a cron store this user cannot write, or one with less than 100 MB free: Hermes 0.21.6+ skips due
@@ -126,16 +147,22 @@ skill is installed. The doctor runs the built-in `hermes cron doctor` when the C
   one fault (`skipped_fires` in `--json`), and their overdue slots are not reported one by one;
 - a delivery still `queued` an hour after its run (0.22.4+ writes the outcome back once the gateway
   drains), as a note;
-- a `bot-chat:<profile>` delivery parked until the target profile runs, which Hermes books as
-  `delivery_failed`, as a note instead of "not delivered";
+- a `bot-chat:<profile>` delivery parked until the target profile can take it, as a note instead of "not
+  delivered". If the built-in check calls it not delivered, its verdict stays a finding, for it may have found
+  something else too, and the doctor says which line is expected;
 - a `script` that is a shell command line (`echo hi`), which 0.22.4+ refuses on create and update.
 
 Without the CLI, and always for `--job`, it performs the basic checks itself: failed last run, undelivered
-result, a missing or overdue `next_run_at`, a failed dispatch, a script outside the scripts directory or
-missing (with a hint when it is a command line), a missing working directory. A built-in doctor that crashes, or a run history that exists but
-cannot be read, is a finding, not a note. Exit codes: `0` healthy, `1` findings (`--job`
-included), `2` unreadable runtime state, `3` invalid arguments or an unknown job; with `--json`, errors
-are JSON too.
+result, a missing or overdue `next_run_at` (a job's `jitter_seconds` is allowed for), a failed dispatch, a
+script outside the scripts directory or missing (with a hint when it is a command line), a working directory
+that is missing or is not a directory. A built-in doctor that crashes, does not start or does not answer in two
+minutes is a finding, and the basic checks run here instead. So is a run history that exists but cannot be
+read. A new install without `jobs.json` has zero jobs, and the other checks go on.
+
+Exit codes: `0` no fault found, `1` findings (`--job` included), `2` no cron directory or an unreadable
+`jobs.json`, `3` invalid arguments (an empty `--job` or `--profile` too) or an unknown job; with `--json`,
+errors are JSON too. `0` does not say that a result was delivered: for that read the run's `delivery:` in the
+`--job` output.
 
 ```text
 == Scheduler ==
@@ -166,7 +193,7 @@ are JSON too.
   as an argument list without a shell. Hermes' own job loader, like every scheduler tick, may repair
   malformed entries in `jobs.json`.
 - It reads `~/.hermes/cron/jobs.json`, the ticker stamps and `executions.db` (opened read-only). It
-  writes nothing and does not read the gateway's admission journals or parked deliveries. Like any
+  changes none of them and does not read the gateway's admission journals or parked deliveries. Like any
   SQLite reader of a WAL database it may create the `-shm`/`-wal` files Hermes itself uses; without
   write access to `cron/` it reads the main file without locks and says so in its notes. A database
   that is locked by a writer is reported as unreadable, not read around.
@@ -174,7 +201,8 @@ are JSON too.
 
 ## Compatibility
 
-Written against Hermes Agent 0.21.5 and checked against 0.21.6, 0.22.0, 0.22.2, 0.22.4, 0.22.5 and 0.23.3:
+Hermes Agent 0.21.5 or newer, checked against the source of 1.0.8. The doctor needs Python 3.9+ and is tested on
+Linux and Windows.
 
 - `in 30m` is one-shot; `30m` and `every 30m` repeat; `every monday 9am` and `weekdays at 9am` become
   cron expressions;
@@ -195,7 +223,10 @@ Written against Hermes Agent 0.21.5 and checked against 0.21.6, 0.22.0, 0.22.2, 
   `grace_minutes`, and skipped slots are booked as `missed` runs, which the doctor does not count as
   failures;
 - since 0.23.2 error text in `jobs.json` and `executions.db` is redacted and cut to 2000 characters, so
-  the doctor shows it that way.
+  the doctor shows it that way;
+- since 1.0.0 a refused delivery opens an incident that only a delivered message closes, and a `bot-chat`
+  output is parked also when its target is busy;
+- since 1.0.8 `jitter_seconds` starts a cron slot up to an hour late on purpose.
 
 On an older Hermes, check flags with `hermes cron create --help` before following the examples.
 
@@ -225,9 +256,10 @@ docs/                            # images used by this README
 python3 -m unittest discover -s tests -v
 ```
 
-The unit tests build `jobs.json` and `executions.db` by hand. CI also runs `contract/` against the latest Hermes
-release: the core itself creates, pauses and runs no-agent jobs, and the doctor must read that store with no
-false findings and with every planted fault found. Locally it needs Hermes core installed in the same Python:
+The unit tests build `jobs.json` and `executions.db` by hand; CI runs them on Linux and Windows. CI also runs
+`contract/` against the latest Hermes release, on every change and once a week: the core itself creates, pauses
+and runs no-agent jobs, and the doctor must read that store with no false findings and with every planted fault
+found. It also checks the texts by which the doctor knows a state that has no field of its own. Locally it needs Hermes core installed in the same Python:
 
 ```bash
 python3 -m unittest discover -s contract -v
