@@ -24,6 +24,11 @@ key, skill or delivery platform; no LLM call was made and one alert was sent. `l
 future `quota_hold_until` means the provider reported an exhausted quota and Hermes postponed the run until
 it recovers — not a bug.
 
+**The agent said "scheduled", but there is no such job.** Since 1.1.0 the agent's own new jobs and changes may wait
+for a consent card. `proposed: true` in the tool's answer means that the job was only suggested, `declined: true` that
+the card was refused, not answered in time or withdrawn; in both cases nothing was saved. Ask the person whether they still
+want the job. Do not create it through the CLI to avoid the card.
+
 **A one-off reminder never came.** Hermes keeps a one-shot after its run as `completed`, switched off. The
 doctor reports a failed or undelivered one for a day, and with `--job <id>` at any time; the built-in
 `hermes cron doctor` looks at active jobs only. Fix the cause, then `hermes cron resume <id> --at <ISO>`. When
@@ -54,6 +59,11 @@ unknown` or `cron admission identity conflict`, and the run is `unknown` in `her
 fire may have run already. Hermes may resume the job itself once the run is reconciled; if it stays
 paused, read the run and its output, then resume deliberately. A one-shot past its time needs
 `resume --at`.
+
+**A job says it has no terminal, files, browser or MCP server.** Since 1.1.0 a job that the agent creates without naming
+toolsets, and that only messages the person, gets read-only tools. `cron-doctor.py --job <id>` shows them under `tools:`. Send
+the complete list with `update`, because it replaces the stored one: the toolsets the job has, `no_mcp` included unless
+the job needs MCP servers, plus the missing one. The person gets a card for that change.
 
 **A job lost all its tools.** Since 0.21.6 `enabled_toolsets: []` means "no tools", not "default tools".
 List the toolsets the job needs with `update`; no tool argument, CLI flag or (since 0.23.2) dashboard save

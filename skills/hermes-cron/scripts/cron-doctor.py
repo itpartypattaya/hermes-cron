@@ -250,6 +250,23 @@ def pinned_route(job):
     return " · ".join(values) or None
 
 
+def tools_of(job) -> str:
+    """The tools an agent run gets. Hermes 1.1.0+ marks a list that it chose itself."""
+    if job.get("no_agent"):
+        return "not used (no_agent)"
+    toolsets = job.get("enabled_toolsets")
+    if toolsets is None:
+        return "the toolsets of the cron platform"
+    if not isinstance(toolsets, list):
+        return f"unreadable (enabled_toolsets is {toolsets!r})"
+    remark = ""
+    if job.get("enabled_toolsets_defaulted") is True:  # the core accepts nothing but `true` as the mark
+        remark = " (read-only set chosen by Hermes: no toolsets were named)"
+    elif toolsets and "no_mcp" not in toolsets:
+        remark = " (no `no_mcp`: enabled MCP servers too, unless the list names some)"
+    return (", ".join(str(name) for name in toolsets) or "none (enabled_toolsets is [])") + remark
+
+
 def recovered_failure(job):
     """`<at>: <detail>` of the sticky `last_failure` (Hermes 0.21.6+) when the job has run fine since."""
     failure = job.get("last_failure")
@@ -1061,6 +1078,7 @@ def print_human(data):
               + (f" · failures: {job['failure_deliver']}" if job.get("failure_deliver") else ""))
         model = "not used (no_agent)" if job.get("no_agent") else detail["pinned"]
         print(f"  model: {model or 'cron.model, else the main model, at fire time'}")
+        print(f"  tools: {tools_of(job)}")
         modes = [name for name, on in (("no_agent", job.get("no_agent")), ("script", job.get("script")),
                                        ("monitor", job.get("monitor_script") or job.get("monitor_url")),
                                        ("context_from", job.get("context_from"))) if on]

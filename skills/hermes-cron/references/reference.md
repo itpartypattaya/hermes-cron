@@ -1,6 +1,6 @@
 # Hermes Cron Reference
 
-Upstream Hermes Agent behaviour, checked against the source of 1.0.8 (cron engine, CLI and agent tool). A
+Upstream Hermes Agent behaviour, checked against the source of 1.1.0 (cron engine, CLI and agent tool). A
 version in brackets is the release that brought the behaviour; the oldest supported one is 0.21.5. Local GitOps layers, chat routing and extra
 fields belong in a separate profile skill, not here. On another version, check flags with
 `hermes cron <command> --help`.
@@ -69,11 +69,40 @@ script path), `no_agent`, `context_from`, `continuity`, `enabled_toolsets`, `wor
 `monitor`, `workdir`, `script`) take `""`; list fields (`skills`, `context_from`) take `[]`; a blank
 `name` is ignored, not cleared; `continuity: false` turns continuity off; `jitter_seconds: 0` removes the spread. Since 0.21.6
 `enabled_toolsets: []` is an explicit zero-tool allowlist (MCP servers included), not a clear.
-Omitting the field means the default set only on create: on update it keeps the stored list, and no
-tool argument or CLI flag removes it. The web dashboard saves an empty toolsets field as no restriction
+Omitting the field on update keeps the stored list, and no tool argument or CLI flag removes it. On create it
+means the toolsets of the `cron` platform (`hermes tools`), except, since 1.1.0, for a job that the agent creates and
+that only messages the person: that one is saved with the read-only toolsets among `web`, `search`, `x_search`,
+`vision` and `session_search` that the platform has enabled, plus `no_mcp` (with none of them enabled: an empty list, no tools), and is marked
+`enabled_toolsets_defaulted`. If the platform is narrowed later, such a job narrows too, until someone changes its
+list. A non-empty list also gets every enabled MCP server, unless it names servers (then only those) or includes
+`no_mcp` (then none). The web dashboard saves an empty toolsets field as no restriction
 (so it cannot set `[]`) and clears a non-empty list, but since 0.23.2 it leaves a stored `[]` as it is;
 then recreate the job.
 `model`, `provider`, `reasoning_effort`, `interpreter` and `grace_minutes` are CLI-only.
+Since 1.1.0 an `update` with the schedule the job already has, in any wording (`every 1d` for `every 24h`), changes
+nothing and leaves `next_run_at` alone.
+
+### Consent cards (1.1.0+)
+
+Only calls of this tool ask. The `hermes cron` CLI, the dashboard and the Scheduled Jobs page of the Desktop app do not.
+
+| Answer of the tool | Meaning |
+| --- | --- |
+| `saved_without_card`, `tell_user` | saved; `tell_user` is the line for the person, with `Undo: /cron remove <id>` outside Desktop |
+| `success: true`, `proposed: true` | not saved; one card with all jobs proposed in the turn follows the reply |
+| `success: false`, `declined: true` | not saved: denied, not answered in time, nobody there to answer, or something changed while the card waited; `error` says which, `deny_reason` holds the person's words |
+| `success: false` without `declined` on `update`/`resume` | not saved; `error` says why, for example that the job was changed or removed while the card waited |
+
+- A job that acts outward asks every time: `deliver` or `failure_deliver` outside the person's own chat, a
+  `script`, a monitor script, `no_agent`, any tool beyond the read-only set, or MCP servers, which a named list
+  without `no_mcp` brings. The card shows the code of the script; if
+  the file changes before the answer, nothing is saved.
+- "Always allow new jobs" is stored as `cron_create` in `command_allowlist`. It covers only suggested jobs that do
+  not act outward, never an edit.
+- A job whose first run passed before the answer is not saved; on a card with several jobs the others are.
+- A turn that was interrupted or failed drops its proposals.
+- A new message instead of an answer withdraws a suggestion card in the CLI, TUI and Desktop. In a messaging chat
+  the card stays until it is answered or times out.
 
 ## Schedules
 
@@ -105,8 +134,9 @@ expected time.
 | `last_failure` | `{at, detail}` of the last failed run; survives later good runs (0.21.6+) |
 | `deliver`, `failure_deliver`, `origin` | result target, failure target, where the job was created |
 | `skills`, `enabled_toolsets` | the agent's skills and tools |
+| `enabled_toolsets_defaulted` | `true`: Hermes chose the read-only toolsets, nobody named any (1.1.0+) |
 | `script`, `no_agent`, `monitor_script`, `monitor_url`, `monitor_state` | modes that avoid needless LLM runs |
-| `context_from` | job ids whose latest output is injected (own `continuity` lives here too) |
+| `context_from` | job ids whose latest output is injected (own `continuity` lives here too); since 1.1.0 whole up to 100,000 characters for all sources together, at least 8,000 each |
 | `model`, `provider`, `base_url` | route pin (`base_url` has no CLI flag: set it in `jobs.json`); empty means `cron.model` or the main model at fire time; a `base_url` needs an explicit `provider` and, for a provider with a stored key, the same scheme, host and port as its endpoint (0.23.6+: `localhost`, `127.0.0.1` and `::1` count as one host) |
 | `workdir`, `repeat` | working directory, repeat limit; re-runs after an unreachable model or a crashed dispatch do not count toward it (0.21.6+) |
 | `fire_claim`, `run_claim` | scheduler leases — who took the run; never edit by hand |
@@ -164,6 +194,7 @@ is pruned later. A one-shot missed by more than two minutes (without `catch_up: 
 | --- | --- | --- |
 | `catch_up_missed` | `true` | one catch-up run after downtime; `false` skips misses beyond the grace window; a job's own `catch_up` and `grace_minutes` override it (0.22.6+) |
 | `allow_agent_scheduling` | `false` | give cron sessions the `cronjob` toolset |
+| `proactive` | `true` | the agent is told to propose jobs, and skills and plugins may add suggestions; `false` stops both, but not the consent cards (1.1.0+) |
 | `preflight` | `true` | check key, skills and delivery before a run → `blocked_config` |
 | `model`, `model_provider` | `""` | model for all unpinned jobs instead of the main one |
 | `wrap_response` | `true` | header with the job name and a footer on delivered replies; a job's own `wrap_response` overrides it (0.23.2+) |

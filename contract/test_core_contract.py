@@ -314,6 +314,84 @@ class RulesTheDoctorRepeats(unittest.TestCase):
         self.assertIsNone(module.schedule_issue(job["schedule"]), job)
 
 
+class ConsentTheSkillDescribes(unittest.TestCase):
+    """What SKILL.md tells the agent about its own `cronjob_manage` calls (Hermes 1.1.0+): which answer means that
+    nothing was saved, and which tools a job gets when none were named. Only the person's click is replaced."""
+
+    CREATE = {"action": "create", "name": "Dentist", "schedule": "every day at 9am", "prompt": "Remind about the visit."}
+
+    def setUp(self):
+        self.home = new_home()
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def ask(self, args, answer=None, in_turn=False):
+        """The tool's answer to a model's call, the kinds of the cards shown and the jobs saved after it."""
+        output = core_code(self.home, "\n".join((
+            "import contextlib, json, os",
+            f"args, answer, in_turn = json.loads({json.dumps(json.dumps([args, answer, in_turn]))})",
+            # Run from a Hermes session, this process would inherit its answer to "is there a person here".
+            "for name in ('HERMES_INTERACTIVE', 'HERMES_GATEWAY_SESSION', 'HERMES_EXEC_ASK', 'HERMES_SESSION_PLATFORM'):",
+            "    os.environ.pop(name, None)",
+            "if answer: os.environ['HERMES_INTERACTIVE'] = '1'",
+            "from approval import schedule_card",
+            "from cron.jobs import load_jobs",
+            "from tools import cronjob_tools, cronjob_turn_proposals",
+            "from tools.registry import registry",
+            "cards = []",
+            "def person(*_, kind=None, **__):",
+            "    cards.append(kind)",
+            "    return {'approved': answer == 'once', 'outcome': 'approved' if answer == 'once' else 'denied'}",
+            "schedule_card._human_decision = person",
+            "turn = cronjob_turn_proposals.turn_job_proposals(None) if in_turn else contextlib.nullcontext()",
+            "with turn as proposals:",
+            "    result = json.loads(registry.dispatch('cronjob_manage', args))",
+            "    if in_turn: proposals.result = {'final_response': 'Done.'}  # the turn ended well: now its card comes",
+            "print('ANSWER ' + json.dumps([result, cards, load_jobs()]))")))
+        return json.loads(output.split("ANSWER ", 1)[1])
+
+    def test_unnamed_toolsets_become_a_read_only_list(self):
+        # Nobody can answer a card here, so the job is saved at once.
+        result, cards, [saved] = self.ask(self.CREATE)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(cards, [])
+        self.assertTrue(saved["enabled_toolsets_defaulted"], saved)
+        self.assertLessEqual(set(saved["enabled_toolsets"]),
+                             {"web", "search", "x_search", "vision", "session_search", "no_mcp"})
+
+    def test_a_declined_card_saves_nothing_even_with_proactive_off(self):
+        (self.home / "config.yaml").write_text("cron:\n  proactive: false\n", encoding="utf-8")
+        result, cards, saved = self.ask(self.CREATE, answer="deny")
+        self.assertEqual((cards, saved), (["schedule"], []), result)
+        self.assertTrue(result["declined"], result)
+
+    def test_a_proposed_job_is_saved_only_when_the_person_keeps_it(self):
+        for answer, names in (("deny", []), ("once", ["Dentist"])):
+            result, cards, saved = self.ask(self.CREATE, answer=answer, in_turn=True)
+            self.assertEqual((result["success"], result["proposed"]), (True, True), result)
+            self.assertEqual((cards, [job["name"] for job in saved]), (["schedule"], names), answer)
+
+    def test_a_named_list_without_no_mcp_asks_at_once_where_mcp_servers_are_on(self):
+        (self.home / "config.yaml").write_text("mcp_servers:\n  demo:\n    command: demo\n", encoding="utf-8")
+        for toolsets, proposed in ((["web"], False), (["web", "no_mcp"], True)):
+            result, cards, saved = self.ask({**self.CREATE, "enabled_toolsets": toolsets}, answer="deny", in_turn=True)
+            self.assertEqual((bool(result.get("proposed")), cards, saved), (proposed, ["schedule"], []), result)
+
+    def test_update_replaces_the_list_of_toolsets(self):
+        _, _, [job] = self.ask(self.CREATE)
+        _, _, [saved] = self.ask({"action": "update", "job_id": job["id"], "enabled_toolsets": ["terminal"]})
+        self.assertEqual(saved["enabled_toolsets"], ["terminal"])
+        self.assertNotIn("enabled_toolsets_defaulted", saved)
+
+    def test_changes_and_resume_ask_but_pause_does_not(self):
+        job_id = create(self.home, "report", "hello.py")
+        _, cards, _ = self.ask({"action": "update", "job_id": job_id, "schedule": "every 2h"}, answer="deny")
+        self.assertEqual(cards, ["schedule_edit"])
+        _, cards, [saved] = self.ask({"action": "pause", "job_id": job_id}, answer="deny")
+        self.assertEqual((cards, saved["state"]), ([], "paused"))
+        result, cards, [saved] = self.ask({"action": "resume", "job_id": job_id}, answer="deny")
+        self.assertEqual((cards, saved["state"]), (["schedule_edit"], "paused"), result)
+
+
 class HistoryStillInWal(unittest.TestCase):
     """A long-running gateway keeps executions.db open, so the latest runs live in -wal for a while."""
 

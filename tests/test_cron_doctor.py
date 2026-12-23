@@ -684,6 +684,26 @@ class CronDoctorTests(unittest.TestCase):
                                  ({"no_agent": True, "script": "ok.py"}, "model: not used (no_agent)")):
             self.assertIn(expected, self.run_doctor([job(**fields)], "--job", "daily").stdout)
 
+    def test_job_detail_names_the_tools_a_run_gets(self):
+        """"The run says it has no terminal": the answer is in the record. Hermes 1.1.0 gives a job the agent made
+        without naming toolsets a read-only list and marks it; `list` shows neither that mark nor an empty list. A named
+        list also brings the enabled MCP servers, unless it has `no_mcp`; only a real `true` is the mark."""
+        (self.home / "scripts").mkdir()
+        (self.home / "scripts" / "ok.py").write_text("print('x')\n", encoding="utf-8")
+        read_only = ["web", "search", "no_mcp"]
+        for fields, expected in (
+                ({}, "tools: the toolsets of the cron platform"),
+                ({"enabled_toolsets": []}, "tools: none (enabled_toolsets is [])"),
+                ({"enabled_toolsets": ["terminal", "web"]},
+                 "tools: terminal, web (no `no_mcp`: enabled MCP servers too, unless the list names some)\n"),
+                ({"enabled_toolsets": ["terminal", "no_mcp"]}, "tools: terminal, no_mcp\n"),
+                ({"enabled_toolsets": ["web", "no_mcp"], "enabled_toolsets_defaulted": "yes"}, "tools: web, no_mcp\n"),
+                ({"enabled_toolsets": read_only, "enabled_toolsets_defaulted": True},
+                 "tools: web, search, no_mcp (read-only set chosen by Hermes: no toolsets were named)"),
+                ({"no_agent": True, "script": "ok.py"}, "tools: not used (no_agent)")):
+            with self.subTest(fields):
+                self.assertIn(expected, self.run_doctor([job(**fields)], "--job", "daily").stdout)
+
     # --- built-in doctor ------------------------------------------------------------------------
 
     def fake_hermes(self, exit_code, output="Cron doctor found 1 issue(s) across 1 job(s):", before=""):
