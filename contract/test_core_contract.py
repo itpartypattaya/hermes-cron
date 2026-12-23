@@ -10,6 +10,7 @@ Needs Hermes core importable by this interpreter (`python -m hermes_cli.main`) a
 or in HERMES_BIN; CI installs the latest core release (the `core-contract` job). Not part of
 `python -m unittest discover -s tests`: run `python -m unittest discover -s contract -v`.
 """
+import importlib.util
 import json
 import os
 import re
@@ -28,7 +29,10 @@ FAIL_ERROR = "disk check failed"
 
 
 def environment(home):
-    env = dict(os.environ, HERMES_HOME=str(home), PYTHONIOENCODING="utf-8", NO_COLOR="1")
+    # Without the switch the core fetches a Python of its own while the test runs, and from then on refuses to run
+    # scripts: this install has no dependency environment beside it, as a real one does.
+    env = dict(os.environ, HERMES_HOME=str(home), PYTHONIOENCODING="utf-8", NO_COLOR="1",
+               HERMES_DISABLE_LAZY_INSTALLS="1")
     env.pop("HERMES_SESSION_KEY", None)
     return env
 
@@ -43,16 +47,17 @@ def core(home, *args, ok=(0,)):
     return result.stdout
 
 
-def core_code(home, code):
+def core_code(home, code, env=None):
     """Run `code` with the core's modules, bound to `home` like a gateway process of that profile."""
-    result = subprocess.run([sys.executable, "-c", code], env=environment(home), capture_output=True,
+    result = subprocess.run([sys.executable, "-c", code], env=env or environment(home), capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=120)
     if result.returncode != 0:
         raise AssertionError(f"core code failed ({result.returncode}):\n{code}\n{result.stdout}\n{result.stderr}")
+    return result.stdout
 
 
-def create(home, name, script, deliver="local", *extra):
-    output = core(home, "cron", "create", "every 1h", "--name", name, "--no-agent", "--script", script,
+def create(home, name, script, deliver="local", *extra, schedule="every 1h"):
+    output = core(home, "cron", "create", schedule, "--name", name, "--no-agent", "--script", script,
                   "--deliver", deliver, *extra)
     match = re.search(r"Created job: (\S+)", output)
     if not match:
@@ -78,6 +83,13 @@ def doctor(home, *args, builtin=False):
     except ValueError:
         raise AssertionError(f"doctor printed no JSON ({result.returncode}):\n{result.stdout}\n{result.stderr}")
     return result.returncode, data
+
+
+def doctor_module():
+    spec = importlib.util.spec_from_file_location("cron_doctor", DOCTOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def hermes_binary():
@@ -171,6 +183,8 @@ class BrokenStore(unittest.TestCase):
             rf'{self.undelivered} "undelivered": result not delivered — .*telegram',
             rf'{self.undelivered} "undelivered": latest completed run \(.+\) was not delivered '
             r"\(delivery_outcome=(failed|not_configured)\)",
+            # Since 1.0.0 a refused delivery opens an incident of its own (cron/delivery_outcome.py).
+            rf'open incident \S+ — {self.undelivered} "undelivered": output delivery to telegram:12345 failed',
         ]
         for n, job_id in enumerate(self.failing, 1):
             patterns += [rf'{job_id} "fails {n}": last run — error: .*{FAIL_ERROR}',
@@ -189,7 +203,7 @@ class BrokenStore(unittest.TestCase):
         self.assertEqual(unexpected, [])
         self.assertEqual(data["notes"], [
             "built-in doctor not run (disabled with --no-builtin) — basic checks were done here"])
-        self.assertEqual(sorted(item["job_id"] for item in data["incidents"]), sorted(self.failing))
+        self.assertEqual(sorted(item["job_id"] for item in data["incidents"]), sorted([*self.failing, self.undelivered]))
         self.assertEqual(data["scheduler"]["last_tick_error"], "contract tick error")
 
     def test_failed_runs_of_a_job(self):
@@ -200,6 +214,104 @@ class BrokenStore(unittest.TestCase):
         self.assertEqual([run["status"] for run in runs], ["failed", "failed"])
         self.assertTrue(all(FAIL_ERROR in run["error"] for run in runs), runs)
         self.assertGreater(runs[0]["claimed_at"], runs[1]["claimed_at"])  # newest first
+
+
+class FinishedOneShots(unittest.TestCase):
+    """What Hermes keeps of a one-shot after its run: the record the doctor must not take for a healthy one."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.home = new_home()
+        cls.fine, cls.failed, cls.undelivered = (
+            create(cls.home, name, "hello.py", schedule="in 1h") for name in ("fine", "failed", "undelivered"))
+        core_code(cls.home, "from cron.jobs import mark_job_run, record_ticker_heartbeat\n"
+                            f"assert mark_job_run({cls.fine!r}, True)\n"
+                            f"assert mark_job_run({cls.failed!r}, False, 'provider down')\n"
+                            f"assert mark_job_run({cls.undelivered!r}, True, delivery_error='chat not found')\n"
+                            "record_ticker_heartbeat(success=True)")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.home, ignore_errors=True)
+
+    def test_failed_and_undelivered_are_found_and_the_good_one_is_not(self):
+        binary = hermes_binary()
+        self.assertIsNotNone(binary, "hermes CLI not found: put it on PATH or set HERMES_BIN")
+        for builtin in (False, True):  # the built-in doctor passes over finished jobs
+            code, data = doctor(self.home, builtin=builtin)
+            self.assertEqual(data["summary"]["completed"], 3, data["summary"])
+            self.assertEqual(code, 1, data)
+            findings = "\n".join(data["findings"])
+            self.assertEqual(len(data["findings"]), 2, findings)
+            self.assertIn(f'{self.failed} "failed": last run — error: provider down', findings)
+            self.assertIn(f'{self.undelivered} "undelivered": result not delivered — chat not found', findings)
+        self.assertEqual(doctor(self.home, "--job", self.fine)[0], 0)
+        self.assertEqual(doctor(self.home, "--job", self.undelivered)[0], 1)
+
+
+class WordsTheDoctorLooksFor(unittest.TestCase):
+    """Some states have no field of their own: the doctor knows them by the text Hermes writes. A rewording in
+    core (1.0.0 changed the parked-delivery one) turns this red instead of a parked delivery into a failure."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doctor = doctor_module()
+        cls.home = new_home()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.home, ignore_errors=True)
+
+    def test_parked_bot_chat_delivery(self):
+        for why in ("target profile not running", "target owner busy (draining)"):
+            text = core_code(self.home, "from pathlib import Path\n"
+                                        "from cron.bot_chat_legacy import park\n"
+                                        "print(park({'id': 'j1', 'execution_id': 'e1'}, 'a1b2', 'out', Path('.'), "
+                                        f"'bot-chat:work', for_failure=False, why={why!r}))").strip()
+            self.assertEqual(self.doctor.delivery_error({"last_delivery_error": text}), (True, ""), text)
+
+    def test_agent_jobs_skipped_without_a_gateway(self):
+        core_code(self.home, "from cron.jobs import create_job, load_jobs\n"
+                             "from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway\n"
+                             "for name in ('one', 'two'):\n"
+                             "    create_job(prompt='Say hello.', schedule='every 1h', name=name, deliver='local')\n"
+                             "assert refuse_agent_jobs_without_gateway(load_jobs()) == []")
+        _, data = doctor(self.home)
+        self.assertEqual(len((data["skipped_fires"] or {}).get("jobs", [])), 2, data)
+        self.assertIn("not running", " ".join(data["skipped_fires"]["states"]))
+
+    def test_other_texts_are_still_in_the_source(self):
+        root = Path(core_code(self.home, "import cron; print(cron.__path__[0])").strip()).parent
+        files = [*(root / "cron").glob("*.py"), *(root / "gateway").glob("*.py"), root / "hermes_cli" / "cron.py"]
+        source = "\n".join(path.read_text(encoding="utf-8") for path in files).lower()
+        phrases = (*self.doctor.AUTO_PAUSE_REASONS, *self.doctor.RESTART_ERRORS, self.doctor.BUILTIN_FOUND,
+                   "restart-safe systemd scope could not be created", "canonical cron session store",
+                   "cron external worker exited before ownership acknowledgement", "cron admission missing")
+        self.assertEqual([phrase for phrase in phrases if phrase not in source], [])
+
+
+class RulesTheDoctorRepeats(unittest.TestCase):
+    def test_default_home(self):
+        user = Path(tempfile.mkdtemp(prefix="cron-contract-user-"))
+        self.addCleanup(shutil.rmtree, user, True)
+        for suffix in ("", "-beta"):
+            env = dict(os.environ, HOME=str(user), USERPROFILE=str(user), LOCALAPPDATA=str(user / "Local"),
+                       HERMES_DATA_DIR_SUFFIX=suffix, PYTHONIOENCODING="utf-8")
+            env.pop("HERMES_HOME", None)
+            expected = core_code(user, "from hermes_constants import get_process_hermes_home as home; print(home())",
+                                 env=env).strip()
+            code = ("import importlib.util as u; s = u.spec_from_file_location('d', {!r}); "
+                    "m = u.module_from_spec(s); s.loader.exec_module(m); print(m.hermes_home())").format(str(DOCTOR))
+            self.assertEqual(core_code(user, code, env=env).strip(), expected)
+
+    def test_jitter_is_stored_as_the_doctor_reads_it(self):
+        home = new_home()
+        self.addCleanup(shutil.rmtree, home, True)
+        create(home, "spread", "hello.py", "local", "--jitter-seconds", "3600", schedule="0 9 * * *")
+        [job] = json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))["jobs"]
+        module = doctor_module()
+        self.assertEqual(module.spread_seconds(job, job["schedule"]["kind"]), 3600, job)
+        self.assertIsNone(module.schedule_issue(job["schedule"]), job)
 
 
 class HistoryStillInWal(unittest.TestCase):

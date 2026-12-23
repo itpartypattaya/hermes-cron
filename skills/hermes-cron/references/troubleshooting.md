@@ -24,6 +24,17 @@ key, skill or delivery platform; no LLM call was made and one alert was sent. `l
 future `quota_hold_until` means the provider reported an exhausted quota and Hermes postponed the run until
 it recovers — not a bug.
 
+**A one-off reminder never came.** Hermes keeps a one-shot after its run as `completed`, switched off. The
+doctor reports a failed or undelivered one for a day, and with `--job <id>` at any time; the built-in
+`hermes cron doctor` looks at active jobs only. Fix the cause, then `hermes cron resume <id> --at <ISO>`. When
+the job is gone altogether, the scheduler was down at that time: a one-shot late by more than two minutes is
+removed, and `hermes cron runs <id>` shows it as `missed`. Create it again, with `--catch-up on` if late is
+better than never.
+
+**The doctor says that a schedule has no expression, interval or time.** A hand edit or a sync damaged
+`schedule` in `jobs.json`. The next run may still be there, the one after it will not. Set the schedule again
+with `hermes cron edit <id> --schedule …`.
+
 **No job fires, the heartbeat is fresh.** Check the cron store: on a full disk (`ENOSPC`), a read-only
 mount (`EROFS`) or wrong permissions (`EACCES`) Hermes 0.21.6+ does not run a job whose run it cannot
 record. `hermes cron status` leads with "Cron store is NOT writable", `hermes doctor` warns below 100 MB
@@ -55,11 +66,17 @@ disappears after the next good tick.
 **The job is not in the list at all.** In a named profile jobs live in `~/.hermes/profiles/<name>/cron/`.
 Run `hermes -p <name> cron list` and `cron-doctor.py --profile <name>`.
 
-**A run stopped half way with a loop warning.** The unattended loop guardrail ended it after repeated
-identical failing tool calls. Read the run output, fix the failing call or the prompt, then `run` it.
+**A run stopped half way with a loop warning.** The unattended loop guardrail ended it: one tool failed 8
+times (before 0.23.6 also after 5 identical calls). Read the run output, fix the failing call or the prompt,
+then `run` it.
 
-**Many jobs fail with the same error.** One fault, not many: the doctor groups it ("the same error
-failed N jobs in the last 24 h"). Look at the host, the config and the model provider, not at the jobs.
+**Every tool call of a run was refused.** Since 0.23.6 such a run is `failed` with "Every tool call in this run
+was refused before it ran". Look at the approval policy, the plugins and the toolsets of the job.
+
+**Many jobs fail with the same error.** The doctor groups it ("the same error failed N jobs in the last
+24 h"). It blames the scheduler or its host only for errors that name them: a failed dispatch, a full disk, a
+read-only mount. Any other shared text is a hint at a common cause, not a proof: compare the model provider,
+the API, the credential, the script and the target of these jobs first.
 A known case on systemd installs: since 0.21.3 Hermes starts every cron run outside the gateway through
 `systemd-run --user --scope`, which needs the gateway user's systemd manager. Without lingering that
 manager lives only while someone is logged in, so runs fail whenever the last SSH session closes and work
@@ -67,7 +84,9 @@ again after a login — `Restart-safe cron worker dispatch failed: cron external
 ownership acknowledgement (exit 1)`. Check `loginctl show-user <user> -p Linger` and
 `/run/user/<uid>/bus`; the fix is `loginctl enable-linger <user>`, run as root. 0.21.3 cached the probe for the
 process lifetime and opened no incident; 0.21.5 re-probes and names the lost bus; an incident and a
-failure notice for this case arrived after 0.21.5 (#123401). Since `last_status` and `failure_streak`
+failure notice for this case arrived after 0.21.5 (#123401). By default a gateway without that manager now
+runs jobs without the scope, which a gateway restart can then interrupt; `cron.require_restart_safe_scope: true`
+makes them fail instead. Since `last_status` and `failure_streak`
 reset on the next good run, a daily job that missed three nights can look healthy by morning — read the
 run history (`cron-doctor.py --job <id>`, `hermes cron runs <id>`), `last_failure` (0.21.6+) and the
 gateway log.
@@ -76,7 +95,8 @@ gateway log.
 0.22.6 the job's own `catch_up` and `grace_minutes`) or after `resume`: a slot missed while paused fires
 once. A job with its own `timezone` (0.22.6+) reads its schedule in that zone, not the profile's. A re-run 5, 15 or 30 minutes after a network error is the
 built-in retry for an unreachable model. Compare the run time with restarts and `resume`, not only with the
-cron expression.
+cron expression. A start up to an hour late at the same offset every time is the job's own `jitter_seconds`
+(1.0.8+).
 
 **The message arrived twice.** Usually the prompt asked the agent to "send" it and the scheduler delivered
 the reply as well. Remove "send" from the prompt and keep one delivery path; use script-only for fixed text.
@@ -85,10 +105,17 @@ the reply as well. Remove "send" from the prompt and keep one delivery path; use
 Since 0.22.4 a drain replaces it with the real outcome, so one that stays for an hour points at the
 gateway or at the run itself (`hermes cron runs <id>`); it does not prove the gateway is down.
 
-**A bot-chat delivery "failed" with `target profile not running; admitted once it is`.** The message is
-parked, not lost: Hermes 0.22.4 hands it over once the target profile's gateway runs, but the run stays
-`delivery_failed`, and the built-in `hermes cron doctor` calls it not delivered. Start the target profile;
-do not resend.
+**A bot-chat delivery is `queued` with `target profile not running` or `target owner busy`.** The message is
+parked, not lost: Hermes hands it over once the target profile's gateway runs and is free. Start the target
+profile; do not resend. If the built-in `hermes cron doctor` calls this delivery not delivered, that line is
+expected; judge its other lines.
+
+**A job's delivery error stays although the job is fine.** Since 1.0.0 a silent run keeps
+`last_delivery_error`: nothing was sent, so nothing proved that the target works. The next delivered message
+clears the error and closes the delivery incident. Check the target with a run that has something to say.
+
+**A Desktop or Web chat created the job, but no message comes.** Since 0.23.6 such an agent job delivers to
+`inbox` by default. Open the Inbox of the app, or set `deliver` to the chat where the message belongs.
 
 **The message went to the wrong place.** Expand `deliver: origin` into the actual chat/thread. Origin is
 where the job was created, not its audience.

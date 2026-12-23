@@ -1,7 +1,9 @@
 # Hermes Cron Reference
 
-Upstream Hermes Agent 0.23.3 behaviour (written against 0.21.5, checked at every release since). Local GitOps layers, chat routing and extra fields belong in a
-separate profile skill, not here. On another version, check flags with `hermes cron <command> --help`.
+Upstream Hermes Agent behaviour, checked against the source of 1.0.8 (cron engine, CLI and agent tool). A
+version in brackets is the release that brought the behaviour; the oldest supported one is 0.21.5. Local GitOps layers, chat routing and extra
+fields belong in a separate profile skill, not here. On another version, check flags with
+`hermes cron <command> --help`.
 
 ## CLI
 
@@ -18,7 +20,8 @@ hermes cron resume <id> --run-now         # same, for now
 hermes cron run <id>                      # a real run now, waits for the result; exit 1 if it ran in place and failed (0.22.4+);
                                           # an extra fire: the next slot and the repeat count stay (0.22.6+)
 hermes cron cancel <id> [--reason ...]    # stop a live run; the schedule stays (0.22.6+)
-hermes cron runs [<id>] [--limit 20]      # durable attempt history (alias: history)
+hermes cron runs [<id>] [--limit 20]      # durable attempt history (alias: history), with what became of each
+                                          # run's message (1.0.0+)
 hermes cron incidents [--state alerted]   # failure incidents
 hermes cron incidents ack <incident_id>   # silence one error signature
 hermes cron notepad <id> [list|get|set|delete] [key] [value]
@@ -32,7 +35,7 @@ hermes cron tick                          # run due jobs once and exit — not a
 | Flag | Meaning |
 | --- | --- |
 | `--name` | human-readable name |
-| `--deliver` | `origin`, `local`, `all`, a platform, `platform:chat_id[:thread_id]`, `bot-chat[:profile]`, `room:<room_id>[@profile]` (a Group Chat; wakes only the bots it @mentions, 0.22.7+); several separated by commas |
+| `--deliver` | `origin`, `local`, `all`, a platform, `platform:chat_id[:thread_id]`, `bot-chat[:profile]`, `room:<room_id>[@profile]` (a Group Chat; wakes only the bots it @mentions, 0.22.7+), `inbox` (the Desktop/Web Inbox, agent jobs only, 0.23.6+); several separated by commas |
 | `--failure-deliver` | target for failure notices only; `local` suppresses them |
 | `--repeat N` | repeat limit |
 | `--skill` | attach a skill (repeatable); `edit` also has `--add-skill`, `--remove-skill`, `--clear-skills` |
@@ -49,6 +52,7 @@ hermes cron tick                          # run due jobs once and exit — not a
 | `--timezone` | IANA zone for this job's wall clock instead of the profile's (0.22.6+) |
 | `--catch-up on\|off` | missed runs: `on` runs once on return, `off` skips them; overrides `cron.catch_up_missed` (0.22.6+) |
 | `--grace-minutes` | catch-up window, 0–1440, for a cron schedule; `0` never runs a miss late (0.22.6+) |
+| `--jitter-seconds` | start each cron slot a fixed 0…N seconds late (up to 3600), so jobs with one schedule do not start together; never early, does not move the schedule; intervals, one-shots and manual runs stay exact; `0` clears (1.0.8+) |
 | `--wrap-response` / `--no-wrap-response` | header and footer around this job's output, overriding `cron.wrap_response`; `edit` also has `--inherit-wrap-response` (0.23.2+) |
 
 ## The `cronjob_manage` tool
@@ -61,9 +65,9 @@ schedule stays). Call `list` before `update`/`pause`/`resume`/`remove`/`run`/`ca
 handle; `prompt` with `run` is transient context for that fire only. Fields for `create`/`update`:
 `prompt`, `schedule`, `name`, `repeat`, `deliver`, `failure_deliver`, `skills`, `script`, `monitor` (URL or
 script path), `no_agent`, `context_from`, `continuity`, `enabled_toolsets`, `workdir`, `attach_to_session`,
-`pinned`, `timezone`, `catch_up`, `wrap_response` (`on`/`off`/`inherit`); create only: `paused`, `paused_reason`. Clearing on `update`: string fields (`failure_deliver`,
+`pinned`, `timezone`, `catch_up`, `jitter_seconds` (1.0.8+), `wrap_response` (`on`/`off`/`inherit`); create only: `paused`, `paused_reason`. Clearing on `update`: string fields (`failure_deliver`,
 `monitor`, `workdir`, `script`) take `""`; list fields (`skills`, `context_from`) take `[]`; a blank
-`name` is ignored, not cleared; `continuity: false` turns continuity off. Since 0.21.6
+`name` is ignored, not cleared; `continuity: false` turns continuity off; `jitter_seconds: 0` removes the spread. Since 0.21.6
 `enabled_toolsets: []` is an explicit zero-tool allowlist (MCP servers included), not a clear.
 Omitting the field means the default set only on create: on update it keeps the stored list, and no
 tool argument or CLI flag removes it. The web dashboard saves an empty toolsets field as no restriction
@@ -82,7 +86,7 @@ then recreate the job.
 | Once, at an exact time | `2026-10-01T09:00:00+07:00` | `once` |
 
 Times without a zone and cron expressions use the job's own `timezone` (0.22.6+), otherwise `timezone`
-from `config.yaml`. A one-shot more than a couple
+from `config.yaml`; since 1.0.0 that holds for a one-shot time without a zone too. A one-shot more than a couple
 of minutes in the past is rejected. After creating a job, compare the computed `next_run_at` with the
 expected time.
 
@@ -95,7 +99,7 @@ expected time.
 | `schedule`, `schedule_display` | normalized schedule and its label |
 | `enabled`, `state`, `paused_at`, `paused_reason` | run permission and pause markers |
 | `next_run_at`, `last_run_at`, `last_status`, `last_error` | runtime state |
-| `last_delivery_error`, `last_delivery_unverified` | delivery failed / not confirmed by the adapter |
+| `last_delivery_error`, `last_delivery_unverified` | delivery failed / not confirmed by the adapter; since 1.0.0 the error survives silent runs, and only a later send clears it |
 | `last_dispatch`, `last_fire_error` | a late or catch-up fire; `{at, detail}` of a fire that was not handed over (e.g. `Skipped: the gateway is not running, …`), cleared by the next successful run |
 | `failure_streak` | consecutive failed runs (delivery failures do not count) |
 | `last_failure` | `{at, detail}` of the last failed run; survives later good runs (0.21.6+) |
@@ -103,7 +107,7 @@ expected time.
 | `skills`, `enabled_toolsets` | the agent's skills and tools |
 | `script`, `no_agent`, `monitor_script`, `monitor_url`, `monitor_state` | modes that avoid needless LLM runs |
 | `context_from` | job ids whose latest output is injected (own `continuity` lives here too) |
-| `model`, `provider`, `base_url` | route pin (`base_url` has no CLI flag: set it in `jobs.json`); empty means `cron.model` or the main model at fire time; a `base_url` needs an explicit `provider` and, for a provider with a stored key, the same scheme, host and port as its endpoint |
+| `model`, `provider`, `base_url` | route pin (`base_url` has no CLI flag: set it in `jobs.json`); empty means `cron.model` or the main model at fire time; a `base_url` needs an explicit `provider` and, for a provider with a stored key, the same scheme, host and port as its endpoint (0.23.6+: `localhost`, `127.0.0.1` and `::1` count as one host) |
 | `workdir`, `repeat` | working directory, repeat limit; re-runs after an unreachable model or a crashed dispatch do not count toward it (0.21.6+) |
 | `fire_claim`, `run_claim` | scheduler leases — who took the run; never edit by hand |
 | `pending_slot`, `last_delivery_queued`, `canonical_completions` | scheduler bookkeeping: a recurring slot handed to the dispatcher, a delivery handed to the queue, ids of completed gateway runs (0.22.4+); never edit by hand |
@@ -128,13 +132,22 @@ computed — read `last_error`).
 0.22.6 one `missed` row books every slot the scheduler skipped (`missed ×N` in `hermes cron runs`): the
 answer to "why did it not fire".
 `executions.delivery_outcome`: `delivered`, `failed`, `not_configured`, `queued`, `suppressed` (silence or
-`local`), `suppressed_acked` (incident acknowledged). Since 0.22.4 a drain writes the real outcome over
+`local`), `suppressed_acked` (incident acknowledged or already alerted). On a failed run it describes the
+failure notice, not the result. `failed` also covers a send that was cut off and may have arrived: since 1.0.8
+`hermes cron runs` shows that one as `unknown (may have arrived)`; do not resend it blindly. Since 0.22.4 a drain writes the real outcome over
 `queued` (on a completed, failed or unknown run) and books a send whose owner died as `failed`; the job
 record follows only while that run is still its latest. A `queued` that stays is a reason to look at
 the gateway and the run, not proof that the gateway is down.
 
 Incidents (`cron_incidents`): `detected` → `alerted` → `resolved`/`closed`. The same job with the same
-error maps to the same incident; a successful run resolves open ones.
+error maps to the same incident; a successful run resolves open ones. Since 1.0.0 a refused delivery opens an
+incident per job and target (`failure_type` `delivery_failed`); a good run leaves it open, the next clean send
+resolves it. Its notice goes to `failure_deliver`, or to the platform's home channel when that is another chat.
+Removing a job does not close its incidents.
+
+A one-shot stays in `jobs.json` after its run as `state=completed`, `enabled=false` with its `last_status`, and
+is pruned later. A one-shot missed by more than two minutes (without `catch_up: true`) is removed: only a
+`missed` run and a file in its output directory remain.
 
 ## Output markers
 
@@ -142,7 +155,7 @@ error maps to the same incident; a successful run resolves open ones.
 | --- | --- | --- |
 | empty stdout | `no_agent` | silence |
 | last line `{"wakeAgent": false}` | job script | silence, the agent is not woken |
-| `[SILENT]` as the whole reply | LLM job | delivery suppressed; never translate it or mix it with text |
+| `[SILENT]` as the whole reply | LLM job | delivery suppressed; it also counts alone on the first or last line, but not inside a sentence; never translate it or mix it with text |
 | `[CRON_FAILURE]` on the first line | LLM job | the run is recorded as failed; the text is the evidence |
 
 ## `cron:` settings in config.yaml
@@ -169,15 +182,19 @@ the global `fallback_providers` chain.
 
 ## Other mechanisms
 
+- **Home directory.** `HERMES_HOME`; without it `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` elsewhere,
+  with the value of `HERMES_DATA_DIR_SUFFIX` appended. The doctor follows the same rule.
 - **Quota hold.** The provider says "retry after N s" and the whole chain is unavailable → `next_run_at`
   is parked until the window reopens; `quota_hold_until` holds that time and `last_status` stays `error`.
   Recurring jobs only; one alert on entering the hold.
 - **Unreachable-model retry.** A network error before the first model call → re-runs after 5, 15 and
-  30 minutes, then the next regular slot. Recurring jobs only (a one-shot has spent its run); the failure
-  alert waits while a retry is pending. Off: `cron.retry_unreachable: false`.
+  30 minutes, then the next regular slot. Since 0.23.6 a session store that stayed locked before any tool ran
+  is retried too, after 1 and 5 minutes. Recurring jobs only (a one-shot has spent its run); since 0.23.6 not
+  for jobs with a pre-check `script` or a monitor (their trigger may be used up) and not for manual runs. The
+  failure alert waits while a retry is pending. Off: `cron.retry_unreachable: false`.
 - **Gateway guard.** A job that restarts or stops the gateway is rejected at creation.
 - **Prompt scan at fire time.** The injection scan runs on create, on update and again at every fire, so
-  a stored job can be blocked after an upgrade. In 0.23.3 a prompt with a `curl` that sends a secret
+  a stored job can be blocked after an upgrade. A prompt with a `curl` that sends a secret
   variable (`Authorization: Bearer|token $…`, in the URL or the body) is refused for any host, GitHub
   included; use `gh api` or move the call into a `--script`.
 - **Runs go through the gateway (0.22.4+).** An agent job is admitted and run by the gateway that owns
@@ -196,18 +213,24 @@ the global `fallback_providers` chain.
   runs on the gateway that owns the store, and a viewer connection (Ink TUI, Desktop, ACP) is refused
   with the reason. A message typed into a running cron session is refused with the reason too.
 - **Parked bot-chat delivery (0.22.4+).** When the gateway of a `bot-chat:<profile>` target is down or
-  starting, the delivery is parked in `cron/bot_chat_pending/` and handed over once it runs, but the run
-  is booked as `delivery_failed` with `… queued (receipt …): target profile not running; admitted once
-  it is`; the built-in `hermes cron doctor` reports it as not delivered. A record already `claimed` is
-  never resent; a malformed one becomes `ambiguous`.
+  starting, the output is parked in `cron/bot_chat_pending/` and a later tick hands it over once. Since 1.0.0
+  the same happens when the target refuses for its own state (draining, busy, a full queue). The run is
+  `delivery_queued` with outcome `queued`, and `last_delivery_queued` holds the receipt; since 1.0.8 it stays
+  so until the hand-over, earlier it could turn `ok` while the output was still parked. The reason reads
+  `… queued (receipt …): target profile not running; admitted once it clears` (up to 0.23 `… once it is`).
+  Should that text stand in `last_delivery_error`, the built-in `hermes cron doctor` calls it not delivered;
+  this doctor names it as parked. `delivered` means that the bot accepted the message, not that it answered; a
+  script-only job's delivery stays `queued`. Since 1.0.8, after three refusals on the merits (permission, a missing
+  session) the output is booked as failed. A record already `claimed` is never resent.
 - **Webhook.** A route `platforms.webhook.extra.routes.<name>.cron_job: <id>` fires an existing job per
   event; the event body becomes transient context for that run.
-- **Loop guardrails.** Unattended (cron, gateway) runs hard-stop repeated failing tool calls
-  (`tool_loop_guardrails.hard_stop_after`): `exact_failure` 5 — the same call failing the same way,
-  `same_tool_failure` 8 — one tool failing with any arguments, `idempotent_no_progress` 5 — the same
-  read-only call repeated without new results. A sequence of different tools is not affected. Since
-  0.22.5 a rate-limited call retried after its cooldown does not count toward `exact_failure`; it still
-  counts toward `same_tool_failure`, so a dead endpoint is still stopped.
+- **Loop guardrails.** Thresholds are in `tool_loop_guardrails.hard_stop_after`. `same_tool_failure` 8 — one
+  tool failing with any arguments — ends an unattended (cron, gateway) run. `exact_failure` 5 — the same call
+  failing the same way — and `idempotent_no_progress` 5 — the same read-only call without new results — ended
+  it too before 0.23.6; since then the repeat is not executed, the model is told to change course, and the run
+  goes on. A sequence of different tools is not affected.
+- **Refused tools (0.23.6+).** A run in which every tool call was refused before it ran (a plugin, a guardrail,
+  a scope, the approval policy) is recorded as failed.
 - **Self-removal.** If a run removes its own job with the tool, its final reply is still delivered. From
   a cron session this is possible only with `allow_agent_scheduling: true`.
 
@@ -220,6 +243,7 @@ the global `fallback_providers` chain.
 | `~/.hermes/cron/deliveries.db` | delivery queue through a live gateway |
 | `~/.hermes/cron/notepad.db` | job notepads |
 | `~/.hermes/cron/output/<job_id>/` | saved run output |
+| `~/.hermes/cron/spread_salt` | random value behind the `jitter_seconds` offsets (1.0.8+); never delete, offsets would change |
 | `~/.hermes/cron/ticker_heartbeat` | `<epoch> <pid>` of the last tick; the PID is the writer |
 | `~/.hermes/cron/ticker_last_success` | time of the last successful tick |
 | `~/.hermes/cron/ticker_last_error` | `<epoch>` and the error of a failed tick; removed after the next good tick |
@@ -228,5 +252,5 @@ the global `fallback_providers` chain.
 | `~/.hermes/scripts/` | job scripts; anything outside is blocked |
 | `~/.hermes/logs/agent.log` | scheduler and delivery logs |
 
-A named profile keeps the same files under `~/.hermes/profiles/<name>/`. Since 0.22 one gateway per
+On Windows read `%LOCALAPPDATA%\hermes\` for `~/.hermes/`. A named profile keeps the same files under `~/.hermes/profiles/<name>/`. Since 0.22 one gateway per
 machine serves all profiles and runs each profile's jobs with that profile's environment and secrets.

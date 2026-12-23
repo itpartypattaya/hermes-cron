@@ -5,18 +5,26 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Core releases come out without a commit here: the core-contract job must still meet each of them.
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
 
 jobs:
   unittest:
-    # 24.04: ubuntu-latest moved to 26.04, which has no Python 3.9 build, and the doctor promises 3.9
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # 24.04: ubuntu-latest moved to 26.04, which has no Python 3.9 build, and the doctor promises 3.9
+        os: [ubuntu-24.04]
         python-version: ["3.9", "3.11", "3.13"]
+        include:
+          # Paths, the default home and file permissions differ on Windows.
+          - {os: windows-latest, python-version: "3.9"}
+          - {os: windows-latest, python-version: "3.13"}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

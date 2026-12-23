@@ -1,6 +1,7 @@
 import contextlib
 import getpass
 import hashlib
+import importlib.util
 import json
 import os
 import sqlite3
@@ -33,6 +34,14 @@ def job(**overrides):
 
 def datetime_iso(offset_seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat()
+
+
+def load_doctor():
+    """The doctor as a module, for checks that need a condition a separate process cannot be given."""
+    spec = importlib.util.spec_from_file_location("cron_doctor", SCRIPT)
+    doctor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(doctor)
+    return doctor
 
 
 class CronDoctorTests(unittest.TestCase):
@@ -90,12 +99,67 @@ class CronDoctorTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["jobs"][0]["state"], "enabled")
 
-    def test_missing_runtime_is_exit_two(self):
-        env = os.environ | {"HERMES_HOME": str(self.home)}
-        result = subprocess.run([sys.executable, str(SCRIPT), "--json", "--no-builtin"], env=env,
-                                text=True, capture_output=True, encoding="utf-8")
+    def test_home_without_a_cron_store_is_exit_two(self):
+        elsewhere = self.home / "not-a-hermes-home"
+        elsewhere.mkdir()
+        result, data = self.payload([], write=False, environment={"HERMES_HOME": str(elsewhere)})
         self.assertEqual(result.returncode, 2)
-        self.assertIn("jobs.json", result.stdout)
+        self.assertIn("no Hermes cron store here", data["error"])
+
+    def test_new_install_without_jobs_file_has_zero_jobs(self):
+        """Hermes writes jobs.json with the first job, so its absence on a new install is not a fault. The
+        other checks must still run: a stale ticker is a finding even when there is nothing to fire yet."""
+        result, data = self.payload([], write=False)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(data["summary"]["total"], 0)
+        self.assertIn("no jobs.json yet", " ".join(data["notes"]))
+        self.assertIn("0 total", self.run_doctor([], write=False).stdout)
+        result, data = self.payload([], write=False, heartbeat=f"{time.time() - 3600} 1")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("stale heartbeat", " ".join(data["findings"]))
+        self.assertEqual(self.run_doctor([], "--job", "nope", write=False).returncode, 3)
+
+    def default_home(self, suffix=""):
+        """Environment without HERMES_HOME, with the user's directories inside the temporary one."""
+        user = self.home / "user"
+        if os.name == "nt":
+            home = user / "AppData" / "Local" / f"hermes{suffix}"
+        else:
+            home = user / f".hermes{suffix}"
+        (home / "cron").mkdir(parents=True)
+        (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [job(id="default-home")]}), encoding="utf-8")
+        environment = dict(os.environ, HOME=str(user), USERPROFILE=str(user), HERMES_DATA_DIR_SUFFIX=suffix,
+                           LOCALAPPDATA=str(user / "AppData" / "Local"))
+        for name in ("HERMES_HOME", "HERMES_DIR"):
+            environment.pop(name, None)
+        return environment
+
+    def jobs_read_with(self, environment):
+        result = subprocess.run([sys.executable, str(SCRIPT), "--json", "--no-builtin"], env=environment,
+                                text=True, capture_output=True, encoding="utf-8")
+        return [item["id"] for item in json.loads(result.stdout).get("jobs", [])]
+
+    def test_default_home_is_the_one_hermes_uses(self):
+        """Without HERMES_HOME: %LOCALAPPDATA%\\hermes on Windows, ~/.hermes elsewhere (hermes_constants.py)."""
+        environment = self.default_home()
+        self.assertEqual(self.jobs_read_with(environment), ["default-home"])
+        self.assertEqual(self.jobs_read_with(dict(environment, HERMES_HOME="  ")), ["default-home"])
+
+    def test_default_home_takes_the_data_dir_suffix(self):
+        self.assertEqual(self.jobs_read_with(self.default_home("-beta")), ["default-home"])
+
+    def test_hermes_home_expands_variables_as_hermes_does(self):
+        self.write_jobs([job(id="expanded")])
+        environment = dict(os.environ, CRON_TEST_ROOT=str(self.home), HERMES_HOME="$CRON_TEST_ROOT")
+        self.assertEqual(self.jobs_read_with(environment), ["expanded"])
+
+    def test_hermes_dir_is_not_a_hermes_variable(self):
+        """Hermes has no HERMES_DIR variable: one set for something else must not move the check away."""
+        stray = self.home / "stray"
+        (stray / "cron").mkdir(parents=True)
+        (stray / "cron" / "jobs.json").write_text(json.dumps({"jobs": [job(id="stray")]}), encoding="utf-8")
+        environment = dict(self.default_home(), HERMES_DIR=str(stray))
+        self.assertEqual(self.jobs_read_with(environment), ["default-home"])
 
     def test_invalid_utf8_jobs_file_is_exit_two_not_traceback(self):
         (self.home / "cron" / "jobs.json").write_bytes(b'{"jobs": ["\xff\xfe"]}')
@@ -108,6 +172,14 @@ class CronDoctorTests(unittest.TestCase):
 
     def test_invalid_arguments_are_exit_three(self):
         self.assertEqual(self.run_doctor([job()], "--runs", "0").returncode, 3)
+
+    def test_empty_job_or_profile_is_exit_three_not_a_general_check(self):
+        """A script that passes an empty variable must not get the verdict on all jobs instead."""
+        for option in ("--job", "--profile"):
+            for value in ("", "  "):
+                result = self.run_doctor([job()], option, value, "--json")
+                self.assertEqual(result.returncode, 3, (option, value, result.stdout))
+                self.assertIn("must not be empty", json.loads(result.stdout)["error"])
 
     def test_wal_database_without_shared_memory_is_still_readable(self):
         """Hermes keeps executions.db in WAL mode; once the last writer exits, -wal and -shm are
@@ -222,10 +294,7 @@ class CronDoctorTests(unittest.TestCase):
         """While a writer holds the database locked, mode=ro fails with "database is locked". That is not
         a missing -shm: reading without locks then may mix two states of a file being written. The doctor
         must report that it cannot read the history, as before the immutable fallback existed."""
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("cron_doctor", SCRIPT)
-        doctor = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(doctor)
+        doctor = load_doctor()
         store = self.wal_history()
         writer = sqlite3.connect(store / "executions.db", isolation_level=None)
         try:
@@ -307,6 +376,17 @@ class CronDoctorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("in the future", " ".join(data["findings"]))
 
+    def test_stale_heartbeat_and_stale_successful_tick_are_findings(self):
+        """The main thing the doctor is for: the ticker stopped, or it loops but no tick succeeds."""
+        for heartbeat_ago, success_ago, expected in ((600, 30, "stale heartbeat"), (5, 3600, "stale successful tick")):
+            self.write_jobs([job()])
+            self.stamp("ticker_heartbeat", f"{time.time() - heartbeat_ago} 1")
+            self.stamp("ticker_last_success", str(time.time() - success_ago))
+            result, data = self.payload([], write=False, heartbeat=False)
+            self.assertEqual(result.returncode, 1, expected)
+            self.assertEqual(len(data["findings"]), 1, data["findings"])
+            self.assertIn(expected, data["findings"][0])
+
     # --- job records ----------------------------------------------------------------------------
 
     def test_half_paused_record_is_finding(self):
@@ -350,6 +430,83 @@ class CronDoctorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("not delivered", " ".join(data["findings"]))
 
+    def test_delivery_failed_without_text_or_history_is_finding(self):
+        """The status alone says that the result did not arrive. The built-in doctor looks at the error text
+        only, so the finding must be there with it, without it and with --job."""
+        silent = job(last_status="delivery_failed", last_delivery_error=None)
+        launcher, _ = self.fake_hermes(0, output="Cron doctor found no issues")
+        for arguments, environment in (((), None), (("--job", "daily"), None), ((), {"HERMES_BIN": str(launcher)})):
+            result = self.run_doctor([silent], *arguments, environment=environment)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("result not delivered — last_status=delivery_failed", result.stdout)
+
+    def one_shot(self, ago, **overrides):
+        """What Hermes keeps of a one-shot after its run: completed, disabled, no next run."""
+        return job(**{"id": "call", "name": "Call the bank", "enabled": False, "state": "completed",
+                      "schedule": {"kind": "once", "run_at": datetime_iso(-ago)}, "next_run_at": None,
+                      "last_run_at": datetime_iso(-ago), **overrides})
+
+    def test_finished_one_shot_that_failed_or_did_not_arrive_is_finding(self):
+        """"Remind me in 30 minutes" ran and broke. Nobody will run it again, so silence loses the reminder.
+        The built-in doctor skips finished jobs, so its presence must not hide the finding either."""
+        launcher, _ = self.fake_hermes(0, output="Cron doctor found no issues")
+        for fields, expected in (
+                ({"last_status": "error", "last_error": "provider down"}, "last run — error: provider down"),
+                ({"last_status": "delivery_failed", "last_delivery_error": "chat not found"},
+                 "result not delivered — chat not found"),
+                ({"last_status": "delivery_failed"}, "last_status=delivery_failed without a recorded reason")):
+            broken = self.one_shot(1200, **fields)
+            for arguments, environment in (((), None), (("--job", "call"), None),
+                                           ((), {"HERMES_BIN": str(launcher)})):
+                result = self.run_doctor([broken], *arguments, environment=environment)
+                self.assertEqual(result.returncode, 1, (fields, arguments, result.stdout))
+                self.assertIn(expected, result.stdout)
+
+    def test_finished_one_shot_undelivered_by_history_is_finding(self):
+        self.executions_db(rows=[("e1", "call", "completed", datetime_iso(-1200), None, datetime_iso(-1190), None,
+                                  "failed")])
+        result, data = self.payload([self.one_shot(1200)])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("delivery_outcome=failed", " ".join(data["findings"]))
+
+    def test_old_finished_one_shot_is_reported_only_when_asked_for(self):
+        old = self.one_shot(3 * 86400, last_status="error", last_error="provider down")
+        self.executions_db(rows=[("e1", "call", "completed", datetime_iso(-3 * 86400), None, None, None, "failed")])
+        result, data = self.payload([old])
+        self.assertEqual(result.returncode, 0, data["findings"])
+        result, data = self.payload([old], "--job", "call")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        findings = " ".join(data["jobs"][0]["findings"])
+        self.assertIn("provider down", findings)
+        self.assertIn("delivery_outcome=failed", findings)
+
+    def test_finished_one_shot_that_worked_or_was_cancelled_is_silent(self):
+        for status in ("ok", "cancelled", "delivery_queued"):
+            for arguments in ((), ("--job", "call")):
+                result = self.run_doctor([self.one_shot(1200, last_status=status)], *arguments)
+                self.assertEqual(result.returncode, 0, (status, result.stdout))
+
+    def test_schedule_without_its_required_part_is_finding(self):
+        """`next_run_at` may still hold a good future time after a bad edit or sync; after that run Hermes
+        cannot compute another (cron/jobs.py, compute_next_run)."""
+        for schedule, expected in (({"kind": "cron"}, "schedule.expr"), ({"kind": "cron", "expr": " "}, "schedule.expr"),
+                                   ({"kind": "interval"}, "schedule.minutes"),
+                                   ({"kind": "interval", "minutes": "30"}, "schedule.minutes"),
+                                   ({"kind": "once"}, "schedule.run_at"),
+                                   ({"kind": "once", "run_at": "tomorrow"}, "schedule.run_at")):
+            for arguments in ((), ("--job", "daily")):
+                result = self.run_doctor([job(schedule=schedule)], *arguments)
+                self.assertEqual(result.returncode, 1, (schedule, result.stdout))
+                self.assertIn(expected, result.stdout)
+
+    def test_every_schedule_form_hermes_stores_is_accepted(self):
+        for schedule in ({"kind": "cron", "expr": "0 9 * * MON-FRI", "display": "weekdays at 9am"},
+                         {"kind": "interval", "minutes": 30, "display": "every 30m"},
+                         {"kind": "once", "run_at": "2099-01-01T09:00:00+07:00", "display": "once"},
+                         {"kind": "once", "run_at": "2099-01-01T09:00:00"}):  # older stores: no offset
+            result, data = self.payload([job(schedule=schedule)])
+            self.assertEqual(result.returncode, 0, (schedule, data["findings"]))
+
     def test_quota_hold_is_note_not_finding(self):
         """Hermes stores a quota hold as last_status=error plus quota_hold_until, never as "held"."""
         held = job(last_status="error", last_error="429 usage limit", quota_hold_until=datetime_iso(3600),
@@ -368,6 +525,16 @@ class CronDoctorTests(unittest.TestCase):
         result, data = self.payload([job(next_run_at=datetime_iso(-20 * 60))])
         self.assertEqual(result.returncode, 1)
         self.assertIn("overdue", " ".join(data["findings"]))
+
+    def test_jitter_window_is_not_overdue(self):
+        """`jitter_seconds` (1.0.8) starts a cron slot late on purpose: 20 minutes past it is on time for a job
+        that may start up to an hour late, and 80 minutes is not. Intervals and one-shots are never spread."""
+        for ago, fields, code in ((20, {"jitter_seconds": 3600}, 0), (80, {"jitter_seconds": 3600}, 1),
+                                  (20, {"jitter_seconds": 60}, 1), (20, {"jitter_seconds": "3600"}, 1),
+                                  (20, {"jitter_seconds": 3600, "schedule": {"kind": "interval", "minutes": 30}}, 1)):
+            result, data = self.payload([job(next_run_at=datetime_iso(-ago * 60), **fields)])
+            self.assertEqual(result.returncode, code, (ago, fields, data["findings"]))
+            self.assertEqual("overdue" in " ".join(data["findings"]), bool(code), (ago, fields))
 
     def test_naive_next_run_is_note_not_guess(self):
         result, data = self.payload([job(next_run_at="2000-01-01T09:00:00")])
@@ -435,6 +602,20 @@ class CronDoctorTests(unittest.TestCase):
         self.assertIn("delivery_outcome=failed", " ".join(data["findings"]))
         self.assertIn("unexpected schema", " ".join(data["notes"]))
 
+    def test_open_incident_of_a_removed_job_is_note(self):
+        self.executions_db(incidents=[("inc9", "gone", "sig", "alerted", "provider 500", "x", "y")])
+        result, data = self.payload([job()])
+        self.assertEqual(result.returncode, 0, data["findings"])
+        self.assertIn("open incident inc9 belongs to a removed job (gone)", " ".join(data["notes"]))
+
+    def test_empty_history_database_is_note(self):
+        """A file cut to zero bytes (a full disk) opens as a valid empty database: say that nothing was read."""
+        (self.home / "cron" / "executions.db").write_bytes(b"")
+        for arguments in ((), ("--job", "daily")):
+            result = self.run_doctor([job()], *arguments)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("executions.db has no executions table", result.stdout)
+
     def test_unreadable_history_is_finding(self):
         (self.home / "cron" / "executions.db").write_bytes(b"not a database at all")
         result, data = self.payload([job()])
@@ -471,15 +652,48 @@ class CronDoctorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertTrue(data["history_problems"])
 
+    def test_job_detail_reports_a_failed_second_read(self):
+        """--job reads the history twice. When a writer takes the lock in between, the runs are missing from the
+        output: that is an incomplete check, not a healthy job. The lock here is a real SQLite one."""
+        self.executions_db(rows=[("e1", "daily", "completed", datetime_iso(-60), None, None, None, "delivered")])
+        self.write_jobs([job()])
+        doctor = load_doctor()
+        first_read = doctor.history
+        writer = sqlite3.connect(self.home / "cron" / "executions.db", isolation_level=None)
+
+        def then_locked(home):
+            result = first_read(home)
+            writer.execute("begin exclusive")
+            return result
+
+        doctor.history = then_locked
+        try:
+            data, code = doctor.report(self.home, "daily", 10, False)
+        finally:
+            writer.execute("rollback")
+            writer.close()
+        self.assertEqual(code, 1, data)
+        self.assertIn("database is locked", " ".join(data["jobs"][0]["findings"]))
+
+    def test_job_detail_names_the_model_a_run_would_use(self):
+        """An unpinned job takes cron.model first (cron/scheduler.py); a no_agent job runs no model at all."""
+        (self.home / "scripts").mkdir()
+        (self.home / "scripts" / "ok.py").write_text("print('x')\n", encoding="utf-8")
+        for fields, expected in (({}, "model: cron.model, else the main model"),
+                                 ({"model": "model-x"}, "model: model-x"),
+                                 ({"no_agent": True, "script": "ok.py"}, "model: not used (no_agent)")):
+            self.assertIn(expected, self.run_doctor([job(**fields)], "--job", "daily").stdout)
+
     # --- built-in doctor ------------------------------------------------------------------------
 
-    def fake_hermes(self, exit_code):
+    def fake_hermes(self, exit_code, output="Cron doctor found 1 issue(s) across 1 job(s):", before=""):
         record = self.home / "argv.json"
         fake = self.home / "fake-hermes.py"
         fake.write_text(
             "import json, sys\n"
             f"json.dump(sys.argv[1:], open({str(record)!r}, 'w'))\n"
-            "print('Cron doctor found 1 issue(s)')\n"
+            f"{before}\n"
+            f"print({output!r})\n"
             f"sys.exit({exit_code})\n", encoding="utf-8")
         launcher = self.home / ("fake-hermes.cmd" if os.name == "nt" else "fake-hermes")
         if os.name == "nt":
@@ -499,6 +713,44 @@ class CronDoctorTests(unittest.TestCase):
         findings = " ".join(data["findings"])
         self.assertIn("built-in", findings)
         self.assertNotIn("last run — error", findings)
+
+    def test_builtin_doctor_that_dies_with_code_one_is_a_failure(self):
+        """Python exits with 1 on a traceback, the same code as "issues found": then nothing was checked, and
+        the basic checks must run here."""
+        launcher, _ = self.fake_hermes(1, before="raise ImportError('No module named croniter')")
+        result, data = self.payload([job(last_status="error", last_error="boom")],
+                                    environment={"HERMES_BIN": str(launcher)})
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(data["builtin"]["ran"])
+        findings = " ".join(data["findings"])
+        self.assertIn("built-in `hermes cron doctor` failed", findings)
+        self.assertIn("last run — error: boom", findings)
+
+    def test_builtin_doctor_that_hangs_or_does_not_start_is_a_failure(self):
+        launcher, _ = self.fake_hermes(0, before="import time; time.sleep(4)")
+        self.write_jobs([job(last_status="error", last_error="boom")])
+        for binary, expected in ((launcher, "no answer in 1 s"), (self.home / "no-such-hermes", "could not start")):
+            doctor = load_doctor()
+            doctor.BUILTIN_TIMEOUT = 1
+            doctor.hermes_binary = lambda: str(binary)
+            data, code = doctor.report(self.home, None, 10, True)
+            self.assertEqual(code, 1)
+            findings = " ".join(data["findings"])
+            self.assertIn(f"failed ({expected}", findings)
+            self.assertIn("last run — error: boom", findings)
+
+    def test_builtin_doctor_does_not_wait_on_the_callers_stdin(self):
+        """Started from a process that keeps its stdin pipe open, the child must not inherit that pipe."""
+        launcher, _ = self.fake_hermes(0, output="Cron doctor found no issues", before="sys.stdin.read()")
+        self.write_jobs([job()])
+        environment = dict(os.environ, HERMES_HOME=str(self.home), HERMES_BIN=str(launcher))
+        doctor = subprocess.Popen([sys.executable, str(SCRIPT), "--json"], env=environment, stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            doctor.wait(timeout=30)
+        finally:
+            doctor.stdin.close()  # lets a waiting child finish
+            doctor.wait(timeout=30)
 
     # --- named profiles and the tick error marker ------------------------------------------------
 
@@ -555,7 +807,7 @@ class CronDoctorTests(unittest.TestCase):
         self.stamps(success_ago=120, error_ago=60)
         result, data = self.payload([job()], write=False, heartbeat=False)
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("the last tick failed (60 s ago)", " ".join(data["findings"]))
+        self.assertRegex(" ".join(data["findings"]), r"the last tick failed \((\d+ s|\d min) ago\)")
         self.assertIn("database is locked", data["scheduler"]["last_tick_error"])
 
     def test_tick_error_older_than_last_success_is_ignored(self):
@@ -601,6 +853,26 @@ class CronDoctorTests(unittest.TestCase):
         result = self.run_doctor([job(script="ok.py")], "--job", "daily")
         self.assertNotIn("script", " ".join(line for line in result.stdout.splitlines() if "🔴" in line))
 
+    def test_workdir_of_an_unknown_user_is_finding_not_traceback(self):
+        """A job moved from another machine: `~name` cannot be expanded here. One such job must not take the
+        report on all the others with it. (Windows guesses other users' homes only when USERNAME matches.)"""
+        moved = job(workdir="~no-such-user-here/project")
+        for arguments in ((), ("--job", "daily")):
+            result = self.run_doctor([moved, job(id="b", state="error", last_error="bad cron")], *arguments,
+                                     environment={"USERNAME": "somebody-else"})
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("workdir cannot be resolved: ~no-such-user-here/project", result.stdout)
+
+    def test_workdir_must_be_a_directory(self):
+        folder = self.home / "мой проект"
+        folder.mkdir()
+        (folder / "notes.txt").write_text("x", encoding="utf-8")
+        result, data = self.payload([job(workdir=str(folder))])
+        self.assertEqual(result.returncode, 0, data["findings"])
+        _, data = self.payload([job(workdir=str(folder / "notes.txt"))])
+        self.assertIn("workdir is not a directory", " ".join(data["findings"]))
+
     def test_script_outside_scripts_dir_is_finding(self):
         (self.home / "scripts").mkdir()
         _, data = self.payload([job(script="../outside.py")])
@@ -618,10 +890,7 @@ class CronDoctorTests(unittest.TestCase):
         self.assertIn("executions.db not found", " ".join(data["notes"]))
 
     def test_read_only_tick_lock_makes_store_unwritable(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("cron_doctor", SCRIPT)
-        doctor = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(doctor)
+        doctor = load_doctor()
         lock = self.home / "cron" / ".tick.lock"
         lock.write_text("", encoding="utf-8")
         lock.chmod(0o444)
@@ -669,6 +938,21 @@ class CronDoctorTests(unittest.TestCase):
         findings = " ".join(data["findings"])
         self.assertIn("the same error failed 3 jobs", findings)
         self.assertIn("ownership acknowledgement", findings)
+
+    def test_shared_error_names_the_host_only_when_the_error_does(self):
+        """Three jobs with one expired key are not a broken scheduler: sending the reader to the host is wrong.
+        A dispatch failure or a full disk is, whatever the jobs do."""
+        jobs = [job(), job(id="tick", name="Tick"), job(id="backup", name="Backup")]
+        for error, host in (("HTTP 401: invalid API key", False), ("report.json: unexpected field", False),
+                            (self.DISPATCH, True), ("OSError: [Errno 28] No space left on device", True)):
+            self.executions_db(rows=self.failed_runs([(name, 300, error) for name in ("daily", "tick", "backup")]))
+            result, data = self.payload(jobs)
+            finding = " ".join(data["findings"])
+            self.assertEqual(result.returncode, 1, error)
+            self.assertIn("the same error failed 3 jobs", finding)
+            self.assertEqual("the scheduler or its host is broken" in finding, host, error)
+            self.assertEqual("a common cause is possible" in finding, not host, error)
+            (self.home / "cron" / "executions.db").unlink()
 
     def test_two_jobs_old_runs_and_different_errors_are_not_shared(self):
         self.executions_db(rows=self.failed_runs([
@@ -732,10 +1016,7 @@ class CronDoctorTests(unittest.TestCase):
         self.assertIn("last failure: 2026-10-07T03:00:00+00:00 — provider timeout", result.stdout)
 
     def test_store_findings(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("cron_doctor", SCRIPT)
-        doctor = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(doctor)
+        doctor = load_doctor()
         store = self.home / "cron"
         self.assertEqual(doctor.store_findings(store, True, 10 << 30), [])
         self.assertIn("not writable", doctor.store_findings(store, False, 10 << 30)[0])
@@ -760,6 +1041,14 @@ class CronDoctorTests(unittest.TestCase):
     SKIP_STARTING = ("Skipped: the gateway is starting (control_socket_timeout), so agent jobs cannot fire; they "
                      "run at the next tick once it is ready. Check it with `hermes gateway status`.")
     PARKED = ("bot-chat:work queued (receipt 3f2a9c1d7e44): target profile not running; admitted once it is")
+    # v1.0.8 cron/bot_chat_legacy.py, park(): other reasons, another ending.
+    PARKED_TEXTS = (
+        PARKED,
+        "bot-chat:work queued (receipt 3f2a9c1d7e44): target profile not running; admitted once it clears",
+        "bot-chat:work queued (receipt 3f2a9c1d7e44): target owner busy (draining); admitted once it clears",
+        "bot-chat:work queued (receipt 3f2a9c1d7e44): target authority unreachable before the send; "
+        "admitted once it clears",
+    )
 
     def auto_paused(self, reason, **overrides):
         return job(enabled=False, state="paused", paused_at="2026-10-22T03:00:00+07:00",
@@ -887,15 +1176,41 @@ class CronDoctorTests(unittest.TestCase):
             self.assertNotIn("Path(", findings, script)  # a plain path, never a repr
 
     def test_parked_bot_chat_delivery_is_note(self):
-        parked = job(deliver="bot-chat:work", last_status="delivery_failed", last_delivery_error=self.PARKED)
         self.executions_db(rows=[("e1", "daily", "completed", datetime_iso(-600), None, datetime_iso(-590),
                                   None, "failed")])
-        result, data = self.payload([parked])
+        for text in self.PARKED_TEXTS:
+            parked = job(deliver="bot-chat:work", last_status="delivery_failed", last_delivery_error=text)
+            result, data = self.payload([parked])
+            self.assertEqual(result.returncode, 0, (text, data["findings"]))
+            self.assertIn("parked until the target profile's gateway runs", " ".join(data["notes"]))
+        # A real delivery failure is a finding, also next to a parked one on another target.
+        for text in ("chat not found", f"{self.PARKED_TEXTS[1]}; telegram: chat not found"):
+            result, data = self.payload([dict(parked, last_delivery_error=text)])
+            self.assertEqual(result.returncode, 1, text)
+            self.assertIn("not delivered — ", " ".join(data["findings"]))
+            self.assertIn("chat not found", " ".join(data["findings"]))
+
+    def test_builtin_finding_says_which_part_is_a_parked_delivery(self):
+        """The built-in doctor calls a recorded parked delivery "not delivered" and exits with 1. Its verdict stays
+        a finding, for it may have found something else as well, but the parked part must be named as expected."""
+        launcher, _ = self.fake_hermes(1)
+        parked = job(deliver="bot-chat:work", last_status="delivery_failed", last_delivery_error=self.PARKED_TEXTS[1])
+        result, data = self.payload([parked], environment={"HERMES_BIN": str(launcher)})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(data["findings"]), 1, data["findings"])
+        self.assertIn('"not delivered" line for daily "Daily summary" is a bot-chat delivery parked on purpose',
+                      data["findings"][0])
+        _, data = self.payload([job()], environment={"HERMES_BIN": str(launcher)})
+        self.assertNotIn("parked", " ".join(data["findings"]))
+
+    def test_stale_queued_bot_chat_delivery_points_at_the_target_profile(self):
+        """What 1.0.8 stores for a parked or unanswered bot-chat output: `delivery_queued` plus the receipt."""
+        waiting = job(deliver="bot-chat:work", last_status="delivery_queued", last_delivery_error=None,
+                      last_delivery_queued={"bot-chat:work": {"status": "queued", "delivery_id": "3f2a9c1d7e44"}})
+        self.executions_db(rows=[self.queued_run()])
+        result, data = self.payload([waiting])
         self.assertEqual(result.returncode, 0, data["findings"])
-        self.assertIn("parked until the target profile's gateway runs", " ".join(data["notes"]))
-        # A real delivery failure next to it is still a finding.
-        _, data = self.payload([dict(parked, last_delivery_error="chat not found")])
-        self.assertIn("not delivered", " ".join(data["findings"]))
+        self.assertIn("check the target profile's gateway, do not resend", " ".join(data["notes"]))
 
     def test_host_store_errors_are_shared_fault(self):
         """Regression guard: 0.22.4 host errors are real faults, never treated as restarts."""
