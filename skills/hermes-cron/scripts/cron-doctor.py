@@ -334,8 +334,10 @@ def held_until(job, now):
 
 
 def from_hold(job, error, now) -> bool:
-    """Whether this recorded error is the closed usage window the job is held for, not another failure."""
-    return held_until(job, now) is not None and error_key(error) == error_key(job.get("last_error"))
+    """Whether this recorded error is the closed usage window the job is held for, not another failure. Two
+    errors may share a long beginning, so the whole text counts. Hermes cuts an incident's text at 500
+    characters: a longer error does not match and stays a finding."""
+    return held_until(job, now) is not None and masked(error) == masked(job.get("last_error"))
 
 
 def expected_stop(job, now):
@@ -777,12 +779,17 @@ def queued_age(run, now):
     return None
 
 
-def error_key(error) -> str:
-    """The error with run-specific details masked, so one fault in many jobs groups into one key."""
+def masked(error) -> str:
+    """The whole error with run-specific details masked."""
     value = " ".join(str(error or "").lower().split())
     for pattern, mask in ERROR_NOISE:
         value = pattern.sub(mask, value)
-    return value[:200]
+    return value
+
+
+def error_key(error) -> str:
+    """One key for one fault in many jobs. Only its beginning: too little to call two errors the same."""
+    return masked(error)[:200]
 
 
 def shared_failures(home: Path, now: datetime):

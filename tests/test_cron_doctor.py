@@ -1436,6 +1436,16 @@ sys.exit(1)
         self.assertIn("2 failed runs in a row", findings)
         self.assertIn("the same error failed 3 jobs", findings)
 
+    def test_failure_that_only_starts_like_the_quota_hold_stays_a_finding(self):
+        """Two tracebacks often share a long beginning and differ in their last line."""
+        stack = "Traceback (most recent call last): " + "File agent/run.py in call_model; " * 10
+        now = datetime_iso(-60)
+        for ending, code in (("RateLimitError: retry after 3590s", 0), ("AuthenticationError: key revoked", 1)):
+            self.executions_db(incidents=[("i1", "daily", "s", "alerted", stack + ending, now, now)])
+            result, data = self.payload([self.held(last_error=stack + "RateLimitError: retry after 3600s")])
+            self.assertEqual(result.returncode, code, data["findings"])
+            (self.home / "cron" / "executions.db").unlink()
+
     # --- hostile text and damaged files -------------------------------------------------------------
 
     def test_control_characters_cannot_forge_the_report(self):
