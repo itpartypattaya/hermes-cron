@@ -1,7 +1,8 @@
 # Hermes Cron Reference
 
 Upstream Hermes Agent behaviour, checked against the source of 1.1.2 (cron engine, CLI and agent tool). A
-version in brackets is the release that brought the behaviour; the oldest supported one is 0.21.5. Local GitOps layers, chat routing and extra
+version in brackets is the release that brought the behaviour; the oldest supported one is 0.21.5. "After 1.1.2" marks
+what the core's main branch had on 2027-01-01 and no release yet: expect it only in a version newer than 1.1.2. Local GitOps layers, chat routing and extra
 fields belong in a separate profile skill, not here. On another version, check flags with
 `hermes cron <command> --help`.
 
@@ -18,7 +19,8 @@ hermes cron resume <id>                   # a paused recurring or one-shot job
 hermes cron resume <id> --at <ISO>        # re-arm a COMPLETED one-shot (one-shots only)
 hermes cron resume <id> --run-now         # same, for now
 hermes cron run <id>                      # a real run now, waits for the result; exit 1 if it ran in place and failed (0.22.4+);
-                                          # an extra fire: the next slot and the repeat count stay (0.22.6+)
+                                          # an extra fire: a future slot and the repeat count stay (0.22.6+), a slot
+                                          # already due is used up; a paused job is not run, yet the exit code is 0
 hermes cron cancel <id> [--reason ...]    # stop a live run; the schedule stays (0.22.6+)
 hermes cron runs [<id>] [--limit 20]      # durable attempt history (alias: history), with what became of each
                                           # run's message (1.0.0+)
@@ -30,7 +32,8 @@ hermes cron tick                          # run due jobs once and exit — not a
                                           # gateway only no_agent jobs run (0.22.4+), see below
 ```
 
-`create` flags (`edit` takes the same; an empty string clears a field):
+`create` flags (`edit` takes the same unless marked, plus `--schedule` and `--prompt` for a new schedule or instruction;
+an empty string clears a field):
 
 | Flag | Meaning |
 | --- | --- |
@@ -48,10 +51,10 @@ hermes cron tick                          # run due jobs once and exit — not a
 | `--pin` | pin the current main model; `edit` has `--unpin` |
 | `--reasoning-effort` | `none` … `ultra` per job |
 | `--interpreter` | Python from your own venv for a `.py` script |
-| `--paused`, `--paused-reason` | create disabled in one write, with a reason |
+| `--paused`, `--paused-reason` | `create` only: save it disabled in one write, with a reason |
 | `--timezone` | IANA zone for this job's wall clock instead of the profile's (0.22.6+) |
 | `--catch-up on\|off` | missed runs: `on` runs once on return, `off` skips them; overrides `cron.catch_up_missed` (0.22.6+) |
-| `--grace-minutes` | catch-up window, 0–1440, for a cron schedule; `0` never runs a miss late (0.22.6+) |
+| `--grace-minutes` | catch-up window, 0–1440, for a cron schedule; `0` runs no miss late, beyond the two minutes every slot has (0.22.6+) |
 | `--jitter-seconds` | start each cron slot a fixed 0…N seconds late (up to 3600), so jobs with one schedule do not start together; never early, does not move the schedule; intervals, one-shots and manual runs stay exact; `0` clears (1.0.8+) |
 | `--wrap-response` / `--no-wrap-response` | header and footer around this job's output, overriding `cron.wrap_response`; `edit` also has `--inherit-wrap-response` (0.23.2+) |
 
@@ -132,6 +135,8 @@ expected time.
 | `last_dispatch`, `last_fire_error` | a late or catch-up fire; `{at, detail}` of a fire that was not handed over (e.g. `Skipped: the gateway is not running, …`), cleared by the next successful run |
 | `failure_streak` | consecutive failed runs (delivery failures do not count) |
 | `last_failure` | `{at, detail}` of the last failed run; survives later good runs (0.21.6+) |
+| `quota_hold_until` | end of a quota hold, see Other mechanisms |
+| `unreachable_retry`, `oneshot_retry` | `{attempt, at, …}` of a planned re-run: of a recurring job (0.21.6+), of a one-time job (after 1.1.2) |
 | `deliver`, `failure_deliver`, `origin` | result target, failure target, where the job was created |
 | `skills`, `enabled_toolsets` | the agent's skills and tools |
 | `enabled_toolsets_defaulted` | `true`: Hermes chose the read-only toolsets, nobody named any (1.1.0+) |
@@ -153,7 +158,8 @@ where the job was created, not automatically the right audience.
 skill or delivery platform, no LLM call was made; `cancelled` — an operator stopped the run, which
 counts as neither a failure nor a success (0.22.6+). A quota hold and a gateway shutdown both store
 `error`: the hold adds `quota_hold_until`, the shutdown says so in `last_error`. The built-in
-`hermes cron doctor` calls a quota hold and a `cancelled` run "last run failed"; neither is a fault.
+`hermes cron doctor` calls a quota hold and a `cancelled` run "last run failed"; neither is a fault. After 1.1.2 it checks
+a `blocked_config` for a missing login or key once more: when the credential works now, it says so and names the next run.
 
 `state`: `scheduled`, `paused`, `completed` (a finished one-shot), `error` (the next run could not be
 computed — read `last_error`).
@@ -161,7 +167,8 @@ computed — read `last_error`).
 `executions.status`: `claimed`, `running`, `completed`, `failed`, `unknown`, `cancelled`, `missed`. Since
 0.22.4 an `unknown` run can still become `completed` or `failed` when its receipt is reconciled. Since
 0.22.6 one `missed` row books every slot the scheduler skipped (`missed ×N` in `hermes cron runs`): the
-answer to "why did it not fire".
+answer to "why did it not fire". The history keeps the newest 1000 finished runs of all jobs together, so a job that runs
+every minute pushes a weekly one out; after 1.1.2 each recurring job keeps its newest 30 at least.
 `executions.delivery_outcome`: `delivered`, `failed`, `not_configured`, `queued`, `suppressed` (silence or
 `local`), `suppressed_acked` (incident acknowledged or already alerted). On a failed run it describes the
 failure notice, not the result. `failed` also covers a send that was cut off and may have arrived: since 1.0.8
@@ -189,6 +196,10 @@ is pruned later. A one-shot missed by more than two minutes (without `catch_up: 
 | `[SILENT]` as the whole reply | LLM job | delivery suppressed; it also counts alone on the first or last line, but not inside a sentence; never translate it or mix it with text |
 | `[CRON_FAILURE]` on the first line | LLM job | the run is recorded as failed; the text is the evidence |
 
+After 1.1.2 Hermes tells every job's agent to report a check that failed or could not be verified instead of answering
+`[SILENT]`, unless the prompt has its own rule for failures ("alert me only after 3 failures in a row"). A reply that is only
+an opening `**`, heading or code fence is then recorded as a failed run.
+
 ## `cron:` settings in config.yaml
 
 | Key | Default | Meaning |
@@ -204,8 +215,12 @@ is pruned later. A one-shot missed by more than two minutes (without `catch_up: 
 | `max_parallel_jobs` | unbounded | due jobs run in parallel per tick |
 | `output_retention` | `50` | output files kept per job |
 | `script_timeout_seconds` | `3600` | timeout of a `no_agent` script |
+| `session_db_timeout_seconds` | `10` | how long a run waits for the session store to open; `0` — no limit |
+| `media_send_timeout_seconds` | `300` | time limit for sending one attachment |
+| `require_restart_safe_scope` | `false` | without a systemd user session a job runs as a direct subprocess; `true` makes it fail instead |
+| `provider`, `chronos` | `""`, — | who decides that a job is due: empty — the gateway's own ticker; `chronos` — the Nous service for gateways that sleep, with its settings under `chronos`. Not the model provider: that is `model_provider` |
 | `failure_repeat_alert_hours` | `6` | when to repeat an alert for the same error; `0` — every time |
-| `retry_unreachable` | `true` | re-run a recurring job that never reached the model (see below) |
+| `retry_unreachable` | `true` | re-run a recurring job that never reached the model, after 1.1.2 a one-time job with `catch_up` too (see below) |
 
 Model resolution: job pin → `cron.model` → the main model (`model.default`) → since 0.22.5, a claimed
 welcome-trial model (`nous/welcome`, only while that trial carries inference; never once a real model
@@ -224,10 +239,25 @@ the global `fallback_providers` chain.
   is parked until the window reopens; `quota_hold_until` holds that time and `last_status` stays `error`.
   Recurring jobs only; one alert on entering the hold.
 - **Unreachable-model retry.** A network error before the first model call → re-runs after 5, 15 and
-  30 minutes, then the next regular slot. Since 0.23.6 a session store that stayed locked before any tool ran
-  is retried too, after 1 and 5 minutes. Recurring jobs only (a one-shot has spent its run); since 0.23.6 not
+  30 minutes, then the next regular slot. None is planned when that slot comes first, or when the run was the last one
+  `repeat` allows. After 1.1.2 the same goes for a provider outage: every attempt ended in a server
+  error (5xx), an overload or a timeout and no model call was completed; rate limits stay with the quota hold, and refusals
+  (login, billing, policy) are never retried. Since 0.23.6 a session store that stayed locked before any tool ran
+  is retried too, after 1 and 5 minutes. Recurring jobs only (a one-shot has spent its run), except that after
+  1.1.2 a one-time job with `catch_up: true` (`--catch-up on`) gets the 5, 15 and 30 minutes too; its `run_at` moves with them. Since 0.23.6 not
   for jobs with a pre-check `script` or a monitor (their trigger may be used up) and not for manual runs. The
   failure alert waits while a retry is pending. Off: `cron.retry_unreachable: false`.
+- **Offer to repeat a finished task (1.1.2+).** After a reply that took tools, Hermes may ask the chat's model one short
+  question (usage shows it as `routine_offer`) and then the person, on one card, whether to do the task again on a schedule.
+  At most one offer per chat. A task whose offer was answered is not offered again, as long as the request has the same
+  words; a card nobody answered does not count. Only in the CLI, TUI and Desktop, and for now only in half of the new
+  installs that share metrics; never in messaging chats, cron runs or `hermes chat -q`, nor with "Always allow new jobs".
+  Off: `cron.proactive: false`.
+- **Output of a failed script (after 1.1.2).** The tool's `list` and the result of a manual `run` show the agent only a line such as `Script exited with code 1`
+  and point to `hermes cron runs <id>`. The captured output stays in `last_error` and in the history; `hermes cron runs`
+  and the doctor of this skill print it, so an agent that reads them sees it.
+- **Writing into a job's chat (after 1.1.2).** In Desktop and Web the message starts an ordinary new chat with a copy of the run; the job is
+  not run again. In the CLI and TUI, and up to 1.1.2 everywhere, such a message is refused. A run that waits in the Inbox is continued in place, in every version.
 - **Gateway guard.** A job that restarts or stops the gateway is rejected at creation.
 - **Prompt scan at fire time.** The injection scan runs on create, on update and again at every fire, so
   a stored job can be blocked after an upgrade. A prompt with a `curl` that sends a secret

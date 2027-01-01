@@ -4,8 +4,9 @@
 Complements the built-in `hermes cron doctor` instead of duplicating it: runs it when the CLI is
 available, then adds what it does not look at — ticker stamps and the last tick error, disabled and
 paused jobs, duplicate ids, malformed entries, half-paused records, consecutive failures, the
-delivery outcome of each job's latest completed run, open failure incidents, the same error across
-several jobs, pinned models, thread-less delivery into chats that use threads, a cron store that
+delivery outcome of each job's latest completed run, a run that was lost before its result was recorded,
+open failure incidents, the same error across several jobs, pinned models, thread-less delivery into
+chats that use threads, a cron store that
 cannot be written (Hermes 0.21.6+ then skips due jobs) and the sticky `last_failure` of a job that
 has recovered since. Without the CLI (or with --no-builtin) the basic checks the built-in would have
 made — failed last run, undelivered result, overdue next_run_at — run here. The built-in looks at active
@@ -15,7 +16,8 @@ for a day after the run, and always with --job.
 Hermes 0.22.4 additions: a pause Hermes set itself after a fire it could not verify (resuming it by hand
 may run the job twice), agent jobs that a headless `hermes cron tick` skipped because no gateway was
 ready (two or more are one fault), a delivery still `queued` an hour after its run, a bot-chat delivery
-parked until the target profile can take it, and a `script` that is a shell command line.
+parked until the target profile can take it, and a `script` that is a shell command line. A re-run that Hermes
+has planned after a run that never reached its model (0.21.6+) is a note next to the failure.
 
 The same error in three or more jobs within a day is reported once: per-job fields hide it. Only an error
 that names the scheduler or its host is called their fault; any other is a possible common cause. `last_status` and `failure_streak` reset on the next good run
@@ -24,8 +26,9 @@ an incident at all — on Hermes 0.21.3 every cron run failed for days with "Res
 dispatch failed … exited before ownership acknowledgement" while the gateway user had no lingering
 systemd session, and no job looked broken for long.
 
-The doctor itself never ticks, executes or changes a job. The built-in doctor is Hermes code: its
-job loader, like every scheduler tick, may repair malformed entries in jobs.json; --no-builtin skips it.
+The doctor itself never ticks, executes or changes a job. The built-in doctor is Hermes code and does what every
+`hermes` command may do: repair malformed entries in jobs.json, create executions.db or the spread_salt file when
+they are missing, and on Windows restore Hermes' own launcher; --no-builtin skips it.
 Either way SQLite may create the -shm and -wal files next to executions.db, as for any reader of it.
 
 The doctor reads the home a bare `hermes` command would use, the profile of `hermes profile use`
@@ -53,7 +56,8 @@ from pathlib import Path
 
 for _stream in (sys.stdout, sys.stderr):
     try:
-        _stream.reconfigure(encoding="utf-8")
+        # Half of a surrogate pair, which JSON can hold, is printed as \\udXXX.
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     except (AttributeError, ValueError):
         pass
 
@@ -75,6 +79,9 @@ BUILTIN_TIMEOUT = 120
 FAILED_RUN_STATUSES = ("failed", "unknown")
 RECOVERED_STATUSES = {"ok", "delivery_queued"}
 PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# One of these makes a folder under profiles/ a profile (hermes_constants.py, named_profile_is_live); a late
+# heartbeat can bring back the bare folder of a deleted one, whose name stays in profiles/.deleted/.
+PROFILE_FILES = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
 LOW_FREE_BYTES = 100 << 20   # `hermes doctor` warns below this before store writes start failing
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -132,6 +139,9 @@ BUILTIN_COUNT = re.compile(r"cron doctor found (\d+) issue", re.IGNORECASE)
 # The terminal of an agent inherits them from its gateway. The first two count when set to anything.
 SUPERVISOR_MARKS = ("HERMES_SUPERVISED_CHILD", "HERMES_S6_SUPERVISED_CHILD")
 SUPERVISOR_FLAGS = ("HERMES_GATEWAY_EXTERNAL_SUPERVISOR", "HERMES_GATEWAY_PROFILE_PIN")
+# Where Hermes keeps a planned re-run: of a recurring job (0.21.6+, cron/unreachable_retry.py), of a one-time
+# job that may run late (after 1.1.2, cron/oneshot_retry.py).
+RERUN_STATES = ("unreachable_retry", "oneshot_retry")
 QUEUED_STALE = 3600          # a queued delivery this old was not written back by a drain
 TERMINAL_RUN_STATUSES = ("completed", "failed", "unknown")
 
@@ -179,7 +189,9 @@ def select_home(requested=None):
     if not PROFILE_NAME.fullmatch(profile):
         return root, profile, source, f"invalid profile name: {profile!r}"
     home = root / "profiles" / profile
-    return home, profile, source, None if home.is_dir() else f"profile not found: {home}"
+    live = (not (home.parent / ".deleted" / profile).exists()
+            and any((home / name).is_file() or (home / name).is_symlink() for name in PROFILE_FILES))
+    return home, profile, source, None if live else f"profile not found: {home}"
 
 
 def text(value):
@@ -231,7 +243,7 @@ def read_stamp(path: Path):
         return None, None, f"{path.name} does not hold a timestamp"
     if not math.isfinite(epoch) or epoch <= 0:
         return None, None, f"{path.name} holds an invalid timestamp ({fields[0]})"
-    pid = int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else None
+    pid = int(fields[1]) if len(fields) > 1 and re.fullmatch(r"[0-9]{1,10}", fields[1]) else None
     return epoch, pid, None
 
 
@@ -328,9 +340,10 @@ def auto_pause_reason(job):
 
 def held_until(job, now):
     """The end of a running quota hold of an active job, else None. Hermes keeps last_status="error" and
-    parks next_run_at; only quota_hold_until marks the hold."""
+    parks next_run_at; only quota_hold_until marks the hold. Another status is of a later run, made by hand."""
     until = parse_time(job.get("quota_hold_until"))
-    return until if job_state(job) == "enabled" and until is not None and until > now else None
+    held = job_state(job) == "enabled" and text(job.get("last_status")) == "error"
+    return until if held and until is not None and until > now else None
 
 
 def from_hold(job, error, now) -> bool:
@@ -338,6 +351,18 @@ def from_hold(job, error, now) -> bool:
     errors may share a long beginning, so the whole text counts. Hermes cuts an incident's text at 500
     characters: a longer error does not match and stays a finding."""
     return held_until(job, now) is not None and masked(error) == masked(job.get("last_error"))
+
+
+def planned_rerun(job, now):
+    """(time, number) of the re-run Hermes has planned after a run that never reached its model, else None.
+    Stale once the schedule no longer stands on that time. The last run may be a later one, made by hand: its
+    error is then another."""
+    for key in RERUN_STATES:
+        state = job.get(key)
+        at = parse_time(state.get("at")) if isinstance(state, dict) else None
+        if at is not None and at > now and at == parse_time(job.get("next_run_at")) and job_state(job) == "enabled":
+            return state["at"], state.get("attempt") if isinstance(state.get("attempt"), int) else None
+    return None
 
 
 def expected_stop(job, now):
@@ -489,6 +514,14 @@ def threaded_chats(jobs):
             if isinstance(job.get("deliver"), str) and job["deliver"].count(":") == 2}
 
 
+def in_origin_thread(job, deliver) -> bool:
+    """Whether `platform:chat` names the chat the job was made in, from a thread: Telegram and Slack jobs then go to
+    that thread (cron/scheduler_delivery.py)."""
+    origin = job.get("origin")
+    return (isinstance(origin, dict) and bool(origin.get("thread_id")) and origin.get("platform") in ("telegram", "slack")
+            and deliver == f"{origin['platform']}:{origin.get('chat_id')}")
+
+
 def script_issue(script, home):
     """Why a job's script cannot run, mirroring the built-in check: it must resolve inside the
     profile's scripts directory and be an existing file. None when it looks fine or home is unknown.
@@ -569,6 +602,11 @@ def analyse_job(job, now, builtin_ran, threaded, home=None, grouped=frozenset(),
     held = held_until(job, now)
     if held:
         notes.append(f"{label}: held until {held.isoformat()} — the provider usage window is closed")
+    rerun = planned_rerun(job, now)
+    if rerun:
+        notes.append(f"{label}: Hermes runs it again by itself at {rerun[0]}"
+                     + (f" (re-run {rerun[1]})" if rerun[1] is not None else "")
+                     + "; the notice of the failure may wait for that — no need to run it by hand")
     if active and isinstance(streak, int) and not isinstance(streak, bool) and streak >= 2:
         # The run that met the closed window counts too. An earlier failure of another kind still has its incident.
         (notes if held else findings).append(f"{label}: {streak} failed runs in a row"
@@ -584,6 +622,11 @@ def analyse_job(job, now, builtin_ran, threaded, home=None, grouped=frozenset(),
         # The built-in doctor looks at the error text only, so it says nothing here.
         findings.append(f"{label}: result not delivered — last_status=delivery_failed without a recorded reason; "
                         f"see `hermes cron runs {job_id_of(job) or '<id>'}`")
+    unverified = job.get("last_delivery_unverified")
+    if unverified and active and not builtin_ran:
+        targets = ", ".join(map(str, unverified)) if isinstance(unverified, list) else unverified
+        findings.append(f"{label}: last delivery unverified ({targets}) — the platform took it without evidence; "
+                        "look in the chat")
     if active and not builtin_ran:
         # So does it make these; here they run only when it did not.
         raw_next = job.get("next_run_at")
@@ -618,7 +661,8 @@ def analyse_job(job, now, builtin_ran, threaded, home=None, grouped=frozenset(),
     deliver = job.get("deliver")
     if deliver in (None, "", "origin"):
         notes.append(f"{label}: deliver=origin — check that the actual chat/thread is the text's audience")
-    elif isinstance(deliver, str) and deliver.count(":") == 1 and chat_of(deliver) in threaded:
+    elif (isinstance(deliver, str) and deliver.count(":") == 1 and chat_of(deliver) in threaded
+          and not in_origin_thread(job, deliver)):
         notes.append(f"{label}: deliver={deliver} without a thread although this chat uses threads — "
                      "the message goes to the general feed")
     return findings, notes
@@ -710,7 +754,7 @@ def history(home: Path):
     """Open incidents, each job's latest completed run as (outcome, claimed_at), and each job's latest
     terminal run whose delivery is still `queued` as {status, claimed_at, finished_at}.
 
-    Returns (incidents, delivery, queued, problems, remarks): problems mean the history could not be
+    Returns (incidents, delivery, last, problems, remarks): problems mean the history could not be
     read and the check is incomplete; remarks are expected gaps such as an older schema. Each table is
     read on its own, so a damaged incidents table does not hide delivery failures and vice versa.
     """
@@ -718,7 +762,7 @@ def history(home: Path):
     if connection is None:
         missing = not (home / "cron" / "executions.db").exists()
         return [], {}, {}, ([] if missing else [error]), ([error] if missing else [])
-    incidents, delivery, queued, problems, remarks = [], {}, {}, [], ([note] if note else [])
+    incidents, delivery, last, problems, remarks = [], {}, {}, [], ([note] if note else [])
     try:
         try:
             available = columns(connection, "cron_incidents")
@@ -751,7 +795,7 @@ def history(home: Path):
                         latest[job_id] = (key, {"status": status, "outcome": outcome, "claimed_at": claimed,
                                                 "finished_at": finished_at})
                 delivery = {str(job_id): (outcome, claimed) for job_id, (_, outcome, claimed) in best.items()}
-                queued = {str(job_id): run for job_id, (_, run) in latest.items() if run["outcome"] == "queued"}
+                last = {str(job_id): run for job_id, (_, run) in latest.items()}
             elif available and EXECUTION_COLUMNS <= available:
                 remarks.append("executions has no delivery_outcome column — delivery not checked")
             elif available:
@@ -763,7 +807,7 @@ def history(home: Path):
             problems.append(f"cannot read executions: {exc}")
     finally:
         connection.close()
-    return incidents, delivery, queued, problems, remarks
+    return incidents, delivery, last, problems, remarks
 
 
 def queued_age(run, now):
@@ -871,9 +915,9 @@ def runs(home: Path, job_id: str, limit: int):
     ], None
 
 
-def history_findings(job, incidents, delivery, queued, names, now, selected=False):
-    """(findings, notes) for one job from the run history: open incidents, an undelivered latest run
-    and a delivery still queued long after its run ended."""
+def history_findings(job, incidents, delivery, last, names, now, selected=False):
+    """(findings, notes) for one job from the run history: open incidents, an undelivered latest run, a latest run
+    that was lost and a delivery still queued long after its run ended."""
     findings, notes, job_id = [], [], job_id_of(job)
     for item in incidents:
         if item["job_id"] == job_id:
@@ -887,8 +931,13 @@ def history_findings(job, incidents, delivery, queued, names, now, selected=Fals
     if last_run_counts(job, now, selected) and outcome in BAD_DELIVERY and not only_parked(job):
         findings.append(f"{tag(job)}: latest completed run ({claimed}) was not delivered "
                         f"(delivery_outcome={outcome})")
-    run = queued.get(job_id)
-    age = queued_age(run, now) if run else None
+    run = last.get(job_id)
+    if (run and run["status"] == "unknown" and not run["outcome"] and last_run_counts(job, now, selected)
+            and instant(job.get("last_run_at")) < instant(run["claimed_at"])):
+        # The process that made the run is gone, and the job still shows how the run before it ended.
+        findings.append(f"{tag(job)}: the latest run ({run['claimed_at']}) has no result: its process ended first. What it "
+                        "had done by then is unknown — check that before running the job again")
+    age = queued_age(run, now) if run and run["outcome"] == "queued" else None
     if age is not None and age > QUEUED_STALE:
         receipts = job.get("last_delivery_queued")
         if isinstance(receipts, dict) and any(str(target).startswith("bot-chat") for target in receipts):
@@ -1051,7 +1100,7 @@ def report(home: Path, selected: str | None, limit: int, use_builtin: bool, prof
                    or text(job.get("name")) is not None and job["name"].casefold() == token]
         if not matched:
             return {"ok": False, "error": f"job \"{selected}\" not found"}, 3
-        incidents, delivery, queued, problems, remarks = history(home)
+        incidents, delivery, last, problems, remarks = history(home)
         threaded = threaded_chats(jobs)
         skipped = gateway_skips(jobs)
         grouped = frozenset(skipped["jobs"]) if skipped else frozenset()
@@ -1063,7 +1112,7 @@ def report(home: Path, selected: str | None, limit: int, use_builtin: bool, prof
                 findings.append(skipped_finding(skipped, names))
             if sum(1 for other in jobs if job_id and job_id_of(other) == job_id) > 1:
                 findings.append(f"{tag(job)}: duplicate id")
-            past_findings, past_notes = history_findings(job, incidents, delivery, queued, names, now, selected=True)
+            past_findings, past_notes = history_findings(job, incidents, delivery, last, names, now, selected=True)
             findings += past_findings
             notes += past_notes
             entries, runs_error = runs(home, job_id, limit)
@@ -1105,9 +1154,9 @@ def report(home: Path, selected: str | None, limit: int, use_builtin: bool, prof
                         "install and config; basic checks were done here")
     elif not builtin["ran"]:
         notes.append(f"built-in doctor not run ({builtin['reason']}) — basic checks were done here")
-    incidents, delivery, queued, problems, remarks = history(home)
+    incidents, delivery, last, problems, remarks = history(home)
     for job in jobs:
-        past_findings, past_notes = history_findings(job, incidents, delivery, queued, names, now)
+        past_findings, past_notes = history_findings(job, incidents, delivery, last, names, now)
         findings += past_findings
         notes += past_notes
     notes += [f"open incident {item['id']} belongs to a removed job ({item['job_id']}): {str(item['error'])[:120]} "

@@ -25,6 +25,23 @@ future `quota_hold_until` means the provider reported an exhausted quota and Her
 it recovers — not a bug. Until then its failure streak, its open incident and the "last run failed" of the
 built-in check are notes in the doctor; an incident with another error stays a finding.
 
+**A job shows an error, but no failure notice came.** When a run never reached its model, Hermes may plan a re-run (after 5,
+15 and 30 minutes) and keep quiet until the last one. If `cron-doctor.py --job <id>` names a time, wait for it. If it
+does not, no re-run is coming: jobs with a pre-check script or a monitor get none, nor does one whose next slot comes
+first. Then look at `failure_deliver` and at the incidents: a repeated error is not announced again for 6 hours.
+
+**The doctor says that the latest run has no result.** The process of that run ended before Hermes could record how it
+went: a crash, a restart, a killed worker. The job itself still shows the run before it. Look at what that run was to
+send or change, then decide whether to run the job again; the finding goes with the next run that ends.
+
+**`cron run` says "Triggered job", but nothing ran.** The job is paused or disabled: the last line of the output says `Job is
+paused/disabled; resume it before running.`, although the exit code is `0`. `resume` switches the whole schedule back on
+and may fire a missed slot at once: agree on that with the person, and check `hermes cron runs <id>` before you run it too.
+
+**A job appeared that neither the person nor the agent asked for.** Since 1.1.2 Hermes may offer to repeat a task it has just
+finished, in the CLI, TUI or Desktop; the person allowed that card. Pause or remove the job like any other;
+`cron.proactive: false` stops the offers.
+
 **The agent said "scheduled", but there is no such job.** Since 1.1.0 the agent's own new jobs and changes may wait
 for a consent card. `proposed: true` in the tool's answer means that the job was only suggested, `declined: true` that
 the card was refused, not answered in time or withdrawn; in both cases nothing was saved. Ask the person whether they still
@@ -33,9 +50,11 @@ want the job. Do not create it through the CLI to avoid the card.
 **A one-off reminder never came.** Hermes keeps a one-shot after its run as `completed`, switched off. The
 doctor reports a failed or undelivered one for a day, and with `--job <id>` at any time; the built-in
 `hermes cron doctor` looks at active jobs only. Fix the cause, then `hermes cron resume <id> --at <ISO>`. When
-the job is gone altogether, the scheduler was down at that time: a one-shot late by more than two minutes is
-removed, and `hermes cron runs <id>` shows it as `missed`. Create it again, with `--catch-up on` if late is
-better than never.
+the job is gone altogether, look for its run before you create it again: `hermes cron runs` without an id still lists
+it. `missed` means that the scheduler was down at that time (a one-shot late by more than two minutes is removed):
+create it again, with `--catch-up on` if late is better than never. `completed` means that it ran: a finished one-shot
+is removed after seven days (`cron.completed_retention_days`), and a second one would do the work twice. No run at all
+proves nothing: check the profile, and ask the person.
 
 **The doctor says that a schedule has no expression, interval or time.** A hand edit or a sync damaged
 `schedule` in `jobs.json`. The next run may still be there, the one after it will not. Set the schedule again
@@ -107,7 +126,8 @@ gateway log.
 0.22.6 the job's own `catch_up` and `grace_minutes`) or after `resume`: a slot missed while paused fires
 once. A job with its own `timezone` (0.22.6+) reads its schedule in that zone, not the profile's. A re-run 5, 15 or 30 minutes after a network error is the
 built-in retry for an unreachable model. Compare the run time with restarts and `resume`, not only with the
-cron expression. A start up to an hour late at the same offset every time is the job's own `jitter_seconds`
+cron expression. When summer time ends, a job with a fixed time inside the repeated hour could fire twice up to 1.1.2; later
+versions fire it once. A start up to an hour late at the same offset every time is the job's own `jitter_seconds`
 (1.0.8+).
 
 **The message arrived twice.** Usually the prompt asked the agent to "send" it and the scheduler delivered
@@ -130,7 +150,7 @@ clears the error and closes the delivery incident. Check the target with a run t
 `inbox` by default. Open the Inbox of the app, or set `deliver` to the chat where the message belongs.
 
 **The message went to the wrong place.** Expand `deliver: origin` into the actual chat/thread. Origin is
-where the job was created, not its audience.
+where the job was created, not its audience. A job without an origin, and a bare platform name, go to a home channel.
 
 **Failure notices flood a shared chat.** Set `failure_deliver` (another target or `local`). A repeated
 alert for the same error comes once per `cron.failure_repeat_alert_hours`; `hermes cron incidents ack <id>`

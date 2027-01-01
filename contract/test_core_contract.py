@@ -26,20 +26,24 @@ from pathlib import Path
 
 DOCTOR = Path(__file__).parents[1] / "skills" / "hermes-cron" / "scripts" / "cron-doctor.py"
 FAIL_ERROR = "disk check failed"
+# What the core gets of the caller's environment. Not the rest: a bot token there would make the undeliverable test
+# message deliverable, and the marks of a gateway this terminal belongs to would choose another home.
+PASSED_ON = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "HOME", "USERPROFILE", "APPDATA",
+             "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "PYTHONPATH", "VIRTUAL_ENV",
+             "PYTHONDONTWRITEBYTECODE", "HERMES_BIN"}
 
 
-def environment(home):
+def environment(home, marks=None):
     # Without the switch the core fetches a Python of its own while the test runs, and from then on refuses to run
     # scripts: this install has no dependency environment beside it, as a real one does.
-    env = dict(os.environ, HERMES_HOME=str(home), PYTHONIOENCODING="utf-8", NO_COLOR="1",
-               HERMES_DISABLE_LAZY_INSTALLS="1")
-    env.pop("HERMES_SESSION_KEY", None)
-    return env
+    env = {name: value for name, value in os.environ.items() if name.upper() in PASSED_ON}
+    return env | {"HERMES_HOME": str(home), "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1",
+                  "HERMES_DISABLE_LAZY_INSTALLS": "1"} | (marks or {})
 
 
-def core(home, *args, ok=(0,)):
+def core(home, *args, ok=(0,), marks=None):
     """`hermes <args>` through this interpreter, so the core under test is the one importable here."""
-    result = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=environment(home),
+    result = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=environment(home, marks),
                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if result.returncode not in ok:
         raise AssertionError(f"hermes {' '.join(args)} failed ({result.returncode}):\n"
@@ -56,9 +60,9 @@ def core_code(home, code, env=None):
     return result.stdout
 
 
-def create(home, name, script, deliver="local", *extra, schedule="every 1h"):
+def create(home, name, script, deliver="local", *extra, schedule="every 1h", marks=None):
     output = core(home, "cron", "create", schedule, "--name", name, "--no-agent", "--script", script,
-                  "--deliver", deliver, *extra)
+                  "--deliver", deliver, *extra, marks=marks)
     match = re.search(r"Created job: (\S+)", output)
     if not match:
         raise AssertionError(f"no job id in `hermes cron create` output:\n{output}")
@@ -74,9 +78,9 @@ def new_home():
     return home
 
 
-def doctor(home, *args, builtin=False):
+def doctor(home, *args, builtin=False, marks=None):
     command = [sys.executable, str(DOCTOR), "--json", *args, *([] if builtin else ["--no-builtin"])]
-    result = subprocess.run(command, env=environment(home), capture_output=True, text=True, encoding="utf-8",
+    result = subprocess.run(command, env=environment(home, marks), capture_output=True, text=True, encoding="utf-8",
                             errors="replace", timeout=300)
     try:
         data = json.loads(result.stdout)
@@ -295,8 +299,8 @@ class RulesTheDoctorRepeats(unittest.TestCase):
         user = Path(tempfile.mkdtemp(prefix="cron-contract-user-"))
         self.addCleanup(shutil.rmtree, user, True)
         for suffix in ("", "-beta"):
-            env = dict(os.environ, HOME=str(user), USERPROFILE=str(user), LOCALAPPDATA=str(user / "Local"),
-                       HERMES_DATA_DIR_SUFFIX=suffix, PYTHONIOENCODING="utf-8")
+            env = environment(user) | {"HOME": str(user), "USERPROFILE": str(user), "LOCALAPPDATA": str(user / "Local"),
+                                       "HERMES_DATA_DIR_SUFFIX": suffix}
             env.pop("HERMES_HOME", None)
             expected = core_code(user, "from hermes_constants import get_process_hermes_home as home; print(home())",
                                  env=env).strip()
@@ -312,6 +316,160 @@ class RulesTheDoctorRepeats(unittest.TestCase):
         module = doctor_module()
         self.assertEqual(module.spread_seconds(job, job["schedule"]["kind"]), 3600, job)
         self.assertIsNone(module.schedule_issue(job["schedule"]), job)
+
+    def test_planned_rerun_is_read_where_the_core_stores_it(self):
+        home = new_home()
+        self.addCleanup(shutil.rmtree, home, True)
+        # An agent job, the only kind that gets one; its next slot is far, or the core waits for that instead.
+        core(home, "cron", "create", "every 12h", "Report the news", "--name", "rerun", "--deliver", "local")
+        create(home, "once", "hello.py", "local", "--catch-up", "on", schedule="in 1h")
+        # The core plans the re-run itself, in the state a failed run leaves: under the lock, after the next slot is known.
+        planned = json.loads(core_code(home, "\n".join((
+            "import json, importlib.util",
+            "from datetime import timedelta",
+            "from cron import jobs, unreachable_retry",
+            "stored = jobs.load_jobs()",
+            "for job in stored:",
+            "    if job['name'] == 'rerun':",
+            "        assert unreachable_retry.plan_retry(job), 'the core planned no re-run'",
+            "    elif importlib.util.find_spec('cron.oneshot_retry'):  # newer than 1.1.2",
+            "        from cron import oneshot_retry",
+            "        job['schedule']['run_at'] = (jobs._hermes_now() - timedelta(seconds=5)).isoformat()",
+            "        assert oneshot_retry.park(job), 'the core planned no re-run'",
+            "    else:",
+            "        continue",
+            "    job.update(last_status='error', last_error='Connection error.')",
+            "jobs.save_jobs(stored)",
+            "print('PLANNED ' + json.dumps({j['name']: j['next_run_at'] for j in stored if j.get('last_status') == 'error'}))",
+        ))).split("PLANNED ", 1)[1])
+        self.assertIn("rerun", planned)
+        _, data = doctor(home)
+        notes = [note for note in data["notes"] if "runs it again by itself" in note]
+        self.assertEqual(len(notes), len(planned), data["notes"])
+        for name, at in planned.items():
+            self.assertTrue(any(f'"{name}"' in note and at in note for note in notes), (name, at, notes))
+
+
+class LostRun(unittest.TestCase):
+    def test_a_run_whose_process_died_is_a_finding(self):
+        """One process starts the run and is gone, as in a crash; the next start of the scheduler books it."""
+        home = new_home()
+        self.addCleanup(shutil.rmtree, home, True)
+        job_id = create(home, "lost", "hello.py")
+        core(home, "cron", "run", job_id)
+        core_code(home, "from cron.jobs import record_ticker_heartbeat; record_ticker_heartbeat(success=True)")
+        self.assertEqual(doctor(home)[1]["findings"], [])
+        core_code(home, "from cron import executions as e\n"
+                        f"e.mark_execution_running(e.create_execution({job_id!r}, source='ticker')['id'])")
+        core_code(home, "from cron.executions import recover_interrupted_executions as recover; assert recover() == 1")
+        code, data = doctor(home)
+        self.assertEqual((code, len(data["findings"])), (1, 1), data["findings"])
+        self.assertIn("has no result", data["findings"][0])
+        core(home, "cron", "run", job_id)  # the next run that ends settles it
+        self.assertEqual(doctor(home)[1]["findings"], [])
+
+
+class ProfileTheCoreChooses(unittest.TestCase):
+    """`hermes profile use` sends bare `hermes` commands to another home. The doctor must read the one they do, or it
+    reports a healthy store nobody uses. The core itself shows its choice: a job is saved where it went."""
+
+    def test_doctor_reads_the_home_of_a_bare_hermes(self):
+        home = new_home()
+        self.addCleanup(shutil.rmtree, home, True)
+        homes = {"default": home}
+        for name in ("work", "other"):
+            homes[name] = home / "profiles" / name
+            (homes[name] / "scripts").mkdir(parents=True)
+            (homes[name] / "config.yaml").touch()  # makes the folder a profile
+            shutil.copy(home / "scripts" / "hello.py", homes[name] / "scripts")
+        sticky = home / "active_profile"
+        for case, (content, at, marks, expected) in enumerate((
+                (b"work\n", home, {}, "work"),
+                (b"\xef\xbb\xbfWork\r\n", home, {}, "work"),
+                (b"default\n", home, {}, "default"),
+                (b"\xff\xfew\x00", home, {}, "default"),
+                (b"work\n", homes["other"], {}, "other"),
+                (b"work\n", home, {"HERMES_SUPERVISED_CHILD": "1"}, "default"),
+                (b"work\n", home, {"HERMES_GATEWAY_PROFILE_PIN": "1"}, "default"))):
+            sticky.write_bytes(content)
+            name = f"probe-{case}"
+            create(at, name, "hello.py", marks=marks)
+            saved = [key for key, where in homes.items() if (where / "cron" / "jobs.json").is_file()
+                     and name in (where / "cron" / "jobs.json").read_text(encoding="utf-8")]
+            _, data = doctor(at, marks=marks)
+            self.assertEqual(saved, [expected], (content, at, marks))
+            self.assertIn(name, [job["name"] for job in data["jobs"]], (content, at, marks))
+            self.assertEqual(data["profile"], expected, (content, at, marks))
+        # What a late heartbeat leaves of a deleted profile: a folder with none of the files that make it one.
+        (home / "profiles" / "gone" / "cron").mkdir(parents=True)
+        sticky.write_bytes(b"gone\n")
+        core(home, "cron", "list", ok=(1,))  # the core refuses every command now
+        self.assertEqual(doctor(home)[0], 2)
+
+
+class NamesTheReferenceLists(unittest.TestCase):
+    """reference.md against the core, both ways: a name the core dropped sends the agent into an error, and a new one
+    the reference lacks is something nobody has looked at yet. Each new core release is checked by the weekly run."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.home = new_home()
+        skill = DOCTOR.parents[1]
+        cls.reference = (skill / "references" / "reference.md").read_text(encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.home, ignore_errors=True)
+
+    def section(self, start, end):
+        return self.reference.split(start, 1)[1].split(end, 1)[0]
+
+    def test_flags_of_create_and_edit(self):
+        """Each command by itself: a flag described for the wrong one ends the command with a usage error."""
+        def flags(text):
+            return set(re.findall(r"`(--[a-z][a-z-]+)", text))
+
+        intro, table = self.section("`create` flags", "## The `cronjob_manage` tool").split("| Flag | Meaning |", 1)
+        documented = {"create": set(), "edit": flags(intro)}
+        for name, meaning in re.findall(r"^\| (`--[^|]+(?:\\\|[^|]+)*) \| (.+) \|$", table, re.MULTILINE):
+            documented["create"] |= flags(name)
+            if "`create` only" not in meaning:
+                documented["edit"] |= flags(name)
+            for extra in re.findall(r"`edit` (?:also has|has|reverses it with) ((?:`--[a-z-]+`(?:, )?)+)", meaning):
+                documented["edit"] |= flags(extra)
+        for command, names in documented.items():
+            usage = core(self.home, "cron", command, "--help").split("\n\n", 1)[0]
+            # The usage line holds every flag; the texts below it name flags of other commands too.
+            real = set(re.findall(r"(?<![\w-])(--[a-z]+(?:-[a-z]+)*)(?![\w-])", usage)) - {"--accept-hooks"}
+            self.assertEqual((sorted(names - real), sorted(real - names)), ([], []), f"{command}: (gone, not described)")
+
+    def test_subcommands(self):
+        documented = set(re.findall(r"^hermes cron ([a-z]+)", self.section("## CLI", "`create` flags"), re.MULTILINE))
+        usage = core(self.home, "cron", "--help")
+        real = set(re.search(r"\{([a-z,]+)\}", usage).group(1).split(",")) - {"add", "rm", "delete", "history"}  # aliases
+        self.assertEqual((sorted(documented - real), sorted(real - documented)), ([], []), "(gone, not described)")
+
+    def test_fields_of_the_tool(self):
+        text = self.section("## The `cronjob_manage` tool", "### Consent cards")
+        real = set(json.loads(core_code(self.home, "import json\nfrom tools import cronjob_tools\n"
+                                                   "from tools.registry import registry\n"
+                                                   "schema = registry.get_entry('cronjob_manage').schema\n"
+                                                   "print('FIELDS ' + json.dumps(list(schema['parameters']['properties'])))"
+                                        ).split("FIELDS ", 1)[1]))
+        fields = text.split("Fields for `create`/`update`:", 1)[1].split("Clearing on `update`", 1)[0]
+        documented = set(re.findall(r"`([a-z_]+)`", fields)) - {"on", "off", "inherit"}
+        self.assertEqual((sorted(documented - real), sorted(real - documented - {"action", "job_id"})), ([], []),
+                         "(gone, not described)")
+
+    def test_settings(self):
+        rows = re.findall(r"^\| (`[^|]+`) \|", self.section("## `cron:` settings", "Model resolution:"), re.MULTILINE)
+        documented = {name.split(".")[0] for row in rows for name in re.findall(r"`([a-z_.]+)`", row)}
+        real = set(json.loads(core_code(self.home, "import json\nfrom hermes_cli.config_defaults import DEFAULT_CONFIG\n"
+                                                   "print('KEYS ' + json.dumps(list(DEFAULT_CONFIG['cron'])))"
+                                        ).split("KEYS ", 1)[1]))
+        # Read by cron/unreachable_retry.py without an entry among the defaults.
+        self.assertEqual((sorted(documented - real - {"retry_unreachable"}), sorted(real - documented)), ([], []),
+                         "(gone, not described)")
 
 
 class ConsentTheSkillDescribes(unittest.TestCase):
@@ -357,6 +515,7 @@ class ConsentTheSkillDescribes(unittest.TestCase):
         self.assertTrue(saved["enabled_toolsets_defaulted"], saved)
         self.assertLessEqual(set(saved["enabled_toolsets"]),
                              {"web", "search", "x_search", "vision", "session_search", "no_mcp"})
+        self.assertLessEqual({"web", "no_mcp"}, set(saved["enabled_toolsets"]))
 
     def test_a_declined_card_saves_nothing_even_with_proactive_off(self):
         (self.home / "config.yaml").write_text("cron:\n  proactive: false\n", encoding="utf-8")
