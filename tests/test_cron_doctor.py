@@ -728,7 +728,8 @@ class CronDoctorTests(unittest.TestCase):
         # Without the built-in doctor ours runs the basic checks; with it, it does not duplicate them.
         result, data = self.payload([job(last_status="error")], environment={"HERMES_BIN": str(launcher)})
         self.assertTrue(data["builtin"]["ran"], data["builtin"])
-        self.assertEqual(json.loads(record.read_text(encoding="utf-8")), ["cron", "doctor"])
+        # The profile is always named: a bare call would follow `hermes profile use` to another home.
+        self.assertEqual(json.loads(record.read_text(encoding="utf-8")), ["--profile", "default", "cron", "doctor"])
         self.assertEqual(result.returncode, 1)
         findings = " ".join(data["findings"])
         self.assertIn("built-in", findings)
@@ -1248,6 +1249,225 @@ class CronDoctorTests(unittest.TestCase):
                       {"canonical_completions": "e1", "pending_slot": 5, "last_delivery_queued": ["x"]}):
             result, data = self.payload([job(**extra)])
             self.assertEqual(result.returncode, 0, (extra, data["findings"]))
+
+    # --- one profile for the doctor and the built-in check ----------------------------------------
+
+    def core_hermes(self):
+        """A stand-in for the real launcher that picks its home as Hermes 0.21.5–1.1.2 does
+        (`_apply_profile_override`) and answers in the format of `hermes cron doctor`. Writes that home
+        to checked.json."""
+        return self.fake_hermes(0, output="", before=f'''
+import os, pathlib, re
+from datetime import datetime, timezone
+args, env = sys.argv[1:], os.environ
+home = pathlib.Path(env["HERMES_HOME"])
+in_profile = home.parent.name == "profiles"
+root = home.parent.parent if in_profile else home
+name = args[args.index("--profile") + 1].strip().lower() if "--profile" in args else None
+pinned = (env.get("HERMES_SUPERVISED_CHILD") or env.get("HERMES_S6_SUPERVISED_CHILD")
+          or any(env.get(key, "").strip().lower() in ("1", "true", "yes", "on")
+                 for key in ("HERMES_GATEWAY_EXTERNAL_SUPERVISOR", "HERMES_GATEWAY_PROFILE_PIN")))
+if name is None and not in_profile and not pinned:
+    try:
+        name = (root / "active_profile").read_text(encoding="utf-8-sig").strip() or None
+    except (OSError, UnicodeDecodeError):
+        pass
+if name is not None:
+    name = name.lower()
+    home = root if name == "default" else root / "profiles" / name
+    if not home.is_dir():
+        sys.exit(f"Error: Saved profile {{name!r}} no longer exists.")
+json.dump(str(home), open({str(self.home / "checked.json")!r}, "w"))
+found = []
+for job in json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))["jobs"]:
+    if not job.get("enabled", True) or job.get("state") in ("paused", "completed"):
+        continue
+    issues = []
+    if job.get("last_status") not in (None, "ok", "delivery_failed", "delivery_queued"):
+        issues.append("last run failed: " + str(job.get("last_error") or "unknown error"))
+    if job.get("last_delivery_error"):
+        issues.append("last run finished but the result was not delivered (" + job["last_delivery_error"] + ").")
+    if datetime.fromisoformat(job["next_run_at"]) < datetime.now(timezone.utc):
+        issues.append("next_run_at is 2.0h overdue — job is not firing (is the scheduler running?)")
+    if issues:
+        found.append((job, issues))
+sys.stdout.reconfigure(encoding="utf-8")
+if not found:
+    print("✓ Cron doctor found no issues")
+    sys.exit(0)
+print(f"Cron doctor found {{sum(len(issues) for _, issues in found)}} issue(s) across {{len(found)}} job(s):\\n")
+for job, issues in found:
+    print(f"  \\x1b[33m{{job['id']}}\\x1b[0m {{job['name']}}")
+    for issue in issues:
+        print(f"    - {{issue}}")
+print("\\nReview the findings above, then run `hermes cron doctor` again.")
+sys.exit(1)
+''')[0]
+
+    def checked_home(self):
+        return Path(json.loads((self.home / "checked.json").read_text(encoding="utf-8")))
+
+    def test_doctor_and_builtin_check_the_same_profile(self):
+        """`hermes profile use work` sends every bare `hermes` command to work, and the built-in check's
+        verdict replaces our basic checks: reading another home than it did hides a broken job."""
+        work = self.profile_home("work")
+        other = self.profile_home("other")
+        launcher = str(self.core_hermes())
+        sticky = self.home / "active_profile"
+        for content, environment, arguments, expected in (
+                (b"work\n", {}, (), work),
+                (b"Work", {}, (), work),
+                (b"\xef\xbb\xbfwork\r\n", {}, (), work),                        # saved by a Windows editor
+                (b"default", {}, (), self.home),
+                (b"DEFAULT\n", {}, (), self.home),
+                (b"", {}, (), self.home),
+                (b" \n", {}, (), self.home),
+                (b"\xff\xfew\x00o\x00r\x00k\x00", {}, (), self.home),           # not UTF-8: Hermes ignores it
+                (None, {}, (), self.home),
+                (b"work", {"HERMES_HOME": str(other)}, (), other),              # inside another profile
+                (b"work", {"HERMES_SUPERVISED_CHILD": "1"}, (), self.home),     # a terminal of the root gateway
+                (b"work", {"HERMES_GATEWAY_PROFILE_PIN": "1"}, (), self.home),
+                (b"work", {"HERMES_GATEWAY_EXTERNAL_SUPERVISOR": "0"}, (), work),
+                (b"work", {}, ("--profile", "default"), self.home),
+                (b"work", {}, ("--profile", "other"), other)):
+            case = (content, environment, arguments)
+            if content is None:
+                sticky.unlink()
+            else:
+                sticky.write_bytes(content)
+            result, data = self.payload([job()], *arguments, environment={"HERMES_BIN": launcher, **environment})
+            self.assertEqual(result.returncode, 0, (case, result.stdout))
+            self.assertEqual(self.checked_home(), expected, case)
+            self.assertEqual([item["id"] for item in data["jobs"]],
+                             ["daily" if expected == self.home else f"{expected.name}-job"], case)
+            self.assertEqual(Path(data["home"]), expected, case)
+            self.assertEqual(data["profile"], "default" if expected == self.home else expected.name, case)
+
+    def test_broken_job_is_found_whatever_profile_is_active(self):
+        """The reproduced case: the root job failed and is overdue, the active profile is healthy. Asking for
+        the root must name the fault, and a check of the active profile must say that this is what it checked."""
+        broken = job(last_status="error", last_error="model down", next_run_at=datetime_iso(-7200))
+        self.profile_home("work")
+        (self.home / "active_profile").write_text("work", encoding="utf-8")
+        environment = {"HERMES_BIN": str(self.core_hermes())}
+        result, data = self.payload([broken], environment=environment)
+        self.assertEqual([item["id"] for item in data["jobs"]], ["work-job"])
+        shown = self.run_doctor([broken], environment=environment).stdout
+        self.assertIn(f"profile work (active_profile): {self.home / 'profiles' / 'work'}", shown)
+        result = self.run_doctor([broken], "--profile", "default", environment=environment)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("last run failed: model down", result.stdout)
+        # --job reads the same home as the general check.
+        self.assertEqual(self.run_doctor([broken], "--job", "work-job").returncode, 0)
+        missing = self.run_doctor([broken], "--job", "daily")
+        self.assertEqual(missing.returncode, 3)
+        self.assertIn("profile work (active_profile)", missing.stdout)
+
+    def test_active_profile_that_is_gone_or_invalid_is_exit_two(self):
+        """Hermes refuses every command then. Falling back to the root would check jobs nobody asked about."""
+        for name in ("gone", "../x", "two words", "work\nother"):
+            (self.home / "active_profile").write_text(name, encoding="utf-8")
+            result, data = self.payload([job()])
+            self.assertEqual(result.returncode, 2, name)
+            self.assertIn("hermes profile use default", data["error"])
+            self.assertEqual(self.run_doctor([job()], "--profile", "default").returncode, 0, name)
+
+    # --- expected stops -----------------------------------------------------------------------------
+
+    def held(self, **overrides):
+        return job(**{**dict(last_status="error", last_error="AuthError: usage limit, retry after 3600s",
+                             quota_hold_until=datetime_iso(3600), next_run_at=datetime_iso(3600)), **overrides})
+
+    def test_quota_hold_and_cancelled_run_are_no_fault_with_the_builtin_doctor(self):
+        """The built-in check calls both "last run failed" and exits with 1; the documentation says that
+        neither is a fault. Hermes stores a cancelled run without an error text."""
+        environment = {"HERMES_BIN": str(self.core_hermes())}
+        cancelled = job(id="stopped", last_status="cancelled", last_error=None)
+        for jobs in ([self.held()], [cancelled], [self.held(), cancelled, job(id="fine")]):
+            result, data = self.payload(jobs, environment=environment)
+            self.assertEqual(data["builtin"]["exit_code"], 1)
+            self.assertEqual(result.returncode, 0, data["findings"])
+            for item in jobs[:2]:
+                self.assertIn(item["id"], " ".join(data["notes"]))
+
+    def test_real_fault_next_to_an_expected_stop_stays_a_finding(self):
+        environment = {"HERMES_BIN": str(self.core_hermes())}
+        cancelled = job(id="stopped", last_status="cancelled", last_error=None)
+        broken = job(id="broken", last_status="error", last_error="boom")
+        for jobs in ([self.held(), broken],
+                     [cancelled, broken],
+                     [dict(cancelled, next_run_at=datetime_iso(-7200))],        # the stopped job itself is overdue
+                     [self.held(last_delivery_error="chat not found")],
+                     [self.held(quota_hold_until=datetime_iso(-60))]):          # the hold is over
+            result, data = self.payload(jobs, environment=environment)
+            self.assertEqual(result.returncode, 1, jobs)
+            self.assertIn("built-in `hermes cron doctor` reported issues", " ".join(data["findings"]))
+        # An answer that does not list its issues cannot be explained away.
+        launcher, _ = self.fake_hermes(1)
+        self.assertEqual(self.run_doctor([self.held()], environment={"HERMES_BIN": str(launcher)}).returncode, 1)
+
+    def test_traces_of_a_quota_hold_are_notes_but_other_failures_are_not(self):
+        """A held run also counts in failure_streak and opens an incident, so a real store shows all three."""
+        quota, now = self.held()["last_error"], datetime_iso(-60)
+        names = ("daily", "second", "third")
+        held = [self.held(id=name, failure_streak=2) for name in names]
+        incidents = [(f"i-{name}", name, "s", "alerted", quota.replace("3600", "3590"), now, now) for name in names]
+        self.executions_db(rows=self.failed_runs([(name, 60, quota) for name in names]), incidents=incidents)
+        result, data = self.payload(held)
+        self.assertEqual(result.returncode, 0, data["findings"])
+        notes = " ".join(data["notes"])
+        for trace in ("2 failed runs in a row", "i-daily", "the same error failed 3 jobs"):
+            self.assertIn(trace, notes)
+        self.assertEqual(self.run_doctor(held, "--job", "daily").returncode, 0)
+        # An earlier failure with another cause has an incident of its own.
+        connection = sqlite3.connect(self.home / "cron" / "executions.db")
+        connection.execute("insert into cron_incidents values ('i-real', 'daily', 's', 'alerted', 'disk gone', ?, ?)",
+                           (now, now))
+        connection.commit()
+        connection.close()
+        result, data = self.payload(held)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(data["findings"]), 1, data["findings"])
+        self.assertIn("disk gone", data["findings"][0])
+        # The hold is over for one job: its failures count again, and the shared error with them.
+        result, data = self.payload([held[0], held[1], dict(held[2], quota_hold_until=datetime_iso(-60))])
+        findings = " ".join(data["findings"])
+        self.assertIn("i-third", findings)
+        self.assertIn("2 failed runs in a row", findings)
+        self.assertIn("the same error failed 3 jobs", findings)
+
+    # --- hostile text and damaged files -------------------------------------------------------------
+
+    def test_control_characters_cannot_forge_the_report(self):
+        """Names and error texts come from outside (a provider's answer, a script's output)."""
+        forged = "x\x1b[2J\r\n\n== Findings ==\n  ✅ none\x07\x9b1A\u2028"
+        broken = job(name=forged, last_status="error", last_error=forged, next_run_at=datetime_iso(-7200))
+        self.executions_db(rows=[("e1", "daily", "failed", datetime_iso(-60), None, None, forged, None)],
+                           incidents=[("i1", "daily", "s", "alerted", forged, "", datetime_iso(-60))])
+        self.stamp("ticker_last_error", f"{time.time() + 1}\nboom\x1b[1A\x07")
+        for arguments, environment in (((), {}), (("--job", "daily"), {}),
+                                       ((), {"HERMES_BIN": str(self.core_hermes())})):
+            result = self.run_doctor([broken], *arguments, environment=environment)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual([char for char in result.stdout if not char.isprintable() and char != "\n"], [],
+                             (arguments, environment))
+            lines = result.stdout.splitlines()
+            self.assertLessEqual(lines.count("== Findings =="), 1)
+            self.assertNotIn("  ✅ none", lines)
+            self.assertIn("\\x1b[2J\\r\\n", result.stdout)
+
+    def test_deeply_nested_jobs_file_is_exit_two_not_traceback(self):
+        """Each Python has its own depth limits, and writing JSON fails earlier than reading it: a depth that
+        was read may end either way, but never in a traceback with the exit code of a finding."""
+        for depth in (1_500, 20_000, 100_000):
+            nested = '{"jobs": [{"id": "daily", "name": "x", "schedule": ' + "[" * depth + "]" * depth + "}]}"
+            (self.home / "cron" / "jobs.json").write_text(nested, encoding="utf-8")
+            for arguments in ((), ("--json",), ("--job", "daily"), ("--job", "daily", "--json")):
+                result = self.run_doctor([], *arguments, write=False)
+                self.assertNotIn("Traceback", result.stderr, (depth, arguments))
+                if depth == 100_000 or result.returncode != 1:
+                    self.assertEqual(result.returncode, 2, (depth, arguments))
+                    self.assertIn("nested too deeply", result.stdout)
 
 
 if __name__ == "__main__":

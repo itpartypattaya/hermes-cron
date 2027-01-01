@@ -114,7 +114,10 @@ py -3 "$env:LOCALAPPDATA\hermes\skills\hermes-cron\scripts\cron-doctor.py"
 ```
 
 The doctor looks where Hermes does: in `HERMES_HOME`, or without it in `~/.hermes`, on Windows in
-`%LOCALAPPDATA%\hermes` (plus `HERMES_DATA_DIR_SUFFIX`, if set).
+`%LOCALAPPDATA%\hermes` (plus `HERMES_DATA_DIR_SUFFIX`, if set). If you have switched with
+`hermes profile use <name>`, both go to that profile; `--profile default` checks the root home. The built-in
+check is always sent to the same profile, and the first line of the report names it (`home`, `profile` and
+`profile_source` in `--json`).
 
 Inside the skill the path is `"${HERMES_SKILL_DIR}/scripts/cron-doctor.py"`, so it works wherever the
 skill is installed. The doctor runs the built-in `hermes cron doctor` when the CLI is found (`PATH`,
@@ -150,6 +153,9 @@ skill is installed. The doctor runs the built-in `hermes cron doctor` when the C
 - a `bot-chat:<profile>` delivery parked until the target profile can take it, as a note instead of "not
   delivered". If the built-in check calls it not delivered, its verdict stays a finding, for it may have found
   something else too, and the doctor says which line is expected;
+- a quota hold and a run cancelled on request, as notes. The built-in check calls both "last run failed" and
+  exits with 1; that verdict becomes a note only when it counted nothing else. The failure streak and the open
+  incident of a hold are notes until it ends, an incident with another error is not;
 - a `script` that is a shell command line (`echo hi`), which 0.22.4+ refuses on create and update.
 
 Without the CLI, and always for `--job`, it performs the basic checks itself: failed last run, undelivered
@@ -159,19 +165,21 @@ that is missing or is not a directory. A built-in doctor that crashes, does not 
 minutes is a finding, and the basic checks run here instead. So is a run history that exists but cannot be
 read. A new install without `jobs.json` has zero jobs, and the other checks go on.
 
-Exit codes: `0` no fault found, `1` findings (`--job` included), `2` no cron directory or an unreadable
-`jobs.json`, `3` invalid arguments (an empty `--job` or `--profile` too) or an unknown job; with `--json`,
+Exit codes: `0` no fault found, `1` findings (`--job` included), `2` no cron directory, an unreadable
+`jobs.json` or an active profile that does not exist, `3` invalid arguments (an empty `--job` or `--profile` too) or an unknown job; with `--json`,
 errors are JSON too. `0` does not say that a result was delivered: for that read the run's `delivery:` in the
 `--job` output.
 
 ```text
+profile default (default): /home/me/.hermes
+
 == Scheduler ==
   heartbeat: 12 s ago, PID 41873
   successful tick: 12 s ago
 
 == Built-in hermes cron doctor ==
-  ✓ Cron doctor found no issues
-    Checked 5 active job(s).
+  | ✓ Cron doctor found no issues
+  |   Checked 5 active job(s).
 
 == Jobs ==
   7 total · 4 enabled · 1 half-paused · 1 paused · 1 completed
@@ -197,6 +205,8 @@ errors are JSON too. `0` does not say that a result was delivered: for that read
   SQLite reader of a WAL database it may create the `-shm`/`-wal` files Hermes itself uses; without
   write access to `cron/` it reads the main file without locks and says so in its notes. A database
   that is locked by a writer is reported as unreadable, not read around.
+- Control characters in job names and error texts are printed spelled out (`\x1b`, `\n`), so that they can
+  neither drive the terminal nor add lines to the report.
 - The skill registers no tools, hooks or middleware and needs no environment variables.
 
 ## Compatibility

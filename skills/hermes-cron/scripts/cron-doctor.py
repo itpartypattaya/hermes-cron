@@ -28,10 +28,12 @@ The doctor itself never ticks, executes or changes a job. The built-in doctor is
 job loader, like every scheduler tick, may repair malformed entries in jobs.json; --no-builtin skips it.
 Either way SQLite may create the -shm and -wal files next to executions.db, as for any reader of it.
 
---profile <name> reads a named profile (<hermes home>/profiles/<name>) and passes the profile to the
-built-in doctor. No custom sync or deployment layer is assumed. Exit codes: 0 no fault
-found (not a proof that a result was delivered), 1 findings, 2 no cron directory or an unreadable
-jobs.json, 3 invalid arguments or an unknown job. Use --json for automation.
+The doctor reads the home a bare `hermes` command would use, the profile of `hermes profile use`
+included; --profile <name> reads another one (<hermes home>/profiles/<name>, or `default` for the root).
+The built-in doctor is always sent to the same home, and the report names it. No custom sync or
+deployment layer is assumed. Exit codes: 0 no fault found (not a proof that a result was delivered),
+1 findings, 2 no cron directory, an unreadable jobs.json or an active profile that does not exist,
+3 invalid arguments or an unknown job. Use --json for automation.
 """
 from __future__ import annotations
 
@@ -76,6 +78,8 @@ PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 LOW_FREE_BYTES = 100 << 20   # `hermes doctor` warns below this before store writes start failing
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Names and error texts come from outside; raw, these could move the cursor or forge lines of the report.
+CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]")
 # Run-specific details that would split one fault into many: timestamps, hex ids, measured durations
 # (Hermes 0.21.6 masks them in incident signatures too: "idle for 603s"), PIDs and ports.
 ERROR_NOISE = (
@@ -123,6 +127,11 @@ PARKED_DELIVERY = re.compile(r"bot-chat:\S+ queued \(receipt [^)]*\): .*?; admit
                              re.IGNORECASE | re.DOTALL)
 # The built-in doctor's summary line. Python exits with 1 on a traceback too, so the code alone is no proof.
 BUILTIN_FOUND = "cron doctor found"
+BUILTIN_COUNT = re.compile(r"cron doctor found (\d+) issue", re.IGNORECASE)
+# Under these a bare `hermes` stays in the home it was given (hermes_cli/main.py, _under_gateway_supervisor).
+# The terminal of an agent inherits them from its gateway. The first two count when set to anything.
+SUPERVISOR_MARKS = ("HERMES_SUPERVISED_CHILD", "HERMES_S6_SUPERVISED_CHILD")
+SUPERVISOR_FLAGS = ("HERMES_GATEWAY_EXTERNAL_SUPERVISOR", "HERMES_GATEWAY_PROFILE_PIN")
 QUEUED_STALE = 3600          # a queued delivery this old was not written back by a drain
 TERMINAL_RUN_STATUSES = ("completed", "failed", "unknown")
 
@@ -139,16 +148,48 @@ def hermes_home() -> Path:
     return Path.home() / f".hermes{suffix}"
 
 
-def default_home(home: Path) -> Path:
-    """The root home that holds `profiles/`, even when HERMES_HOME already points at a profile."""
-    if home.parent.name == "profiles" and PROFILE_NAME.fullmatch(home.name):
-        return home.parent.parent
-    return home
+def active_profile(root: Path) -> str:
+    """The profile `hermes profile use` chose, read as Hermes reads it: an empty or unreadable file means
+    the root home, as does a process that belongs to a supervised gateway."""
+    if (any(os.environ.get(name) for name in SUPERVISOR_MARKS)
+            or any(os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"} for name in SUPERVISOR_FLAGS)):
+        return "default"
+    try:
+        return (root / "active_profile").read_text(encoding="utf-8-sig").strip().lower() or "default"
+    except (OSError, UnicodeDecodeError):
+        return "default"
+
+
+def select_home(requested=None):
+    """(home, profile, source, problem) by the rule of Hermes (hermes_cli/main.py, _apply_profile_override):
+    --profile; else HERMES_HOME when it is a profile directory; else the active profile of the root home,
+    also when HERMES_HOME names that root. `problem` is set when the chosen profile cannot be read."""
+    home = hermes_home()
+    explicit = bool(os.environ.get("HERMES_HOME", "").strip())
+    inside = explicit and home.parent.name == "profiles"
+    root = home.parent.parent if inside else home
+    if requested is not None:
+        profile, source = requested.strip().lower(), "--profile"
+    elif inside:
+        return home, home.name, "HERMES_HOME", None
+    else:
+        profile, source = active_profile(root), "active_profile"
+    if profile == "default":
+        return root, profile, source if requested is not None else "HERMES_HOME" if explicit else "default", None
+    if not PROFILE_NAME.fullmatch(profile):
+        return root, profile, source, f"invalid profile name: {profile!r}"
+    home = root / "profiles" / profile
+    return home, profile, source, None if home.is_dir() else f"profile not found: {home}"
 
 
 def text(value):
     """The value when it is a string, otherwise None — guards set lookups against lists and dicts."""
     return value if isinstance(value, str) else None
+
+
+def visible(line) -> str:
+    """The line with its control characters spelled out (`\\x1b`, `\\n`); tabs stay."""
+    return CONTROL.sub(lambda match: match.group().encode("unicode_escape").decode("ascii"), str(line))
 
 
 def parse_time(value):
@@ -282,6 +323,29 @@ def auto_pause_reason(job):
     reason = (text(job.get("paused_reason")) or "").strip()
     if has_pause_marker(job) and reason.lower().startswith(AUTO_PAUSE_REASONS):
         return reason
+    return None
+
+
+def held_until(job, now):
+    """The end of a running quota hold of an active job, else None. Hermes keeps last_status="error" and
+    parks next_run_at; only quota_hold_until marks the hold."""
+    until = parse_time(job.get("quota_hold_until"))
+    return until if job_state(job) == "enabled" and until is not None and until > now else None
+
+
+def from_hold(job, error, now) -> bool:
+    """Whether this recorded error is the closed usage window the job is held for, not another failure."""
+    return held_until(job, now) is not None and error_key(error) == error_key(job.get("last_error"))
+
+
+def expected_stop(job, now):
+    """Why the built-in doctor's "last run failed" is no fault of an active job, else None."""
+    if job_state(job) != "enabled":
+        return None
+    if text(job.get("last_status")) == "cancelled":
+        return "the run was cancelled on request"
+    if text(job.get("last_status")) == "error" and held_until(job, now):
+        return "the provider usage window is closed (quota_hold_until)"
     return None
 
 
@@ -499,14 +563,14 @@ def analyse_job(job, now, builtin_ran, threaded, home=None, grouped=frozenset(),
     if failure:
         notes.append(f"{label}: last failure at {failure} — recovered since; read the run history")
     streak = job.get("failure_streak")
-    if active and isinstance(streak, int) and not isinstance(streak, bool) and streak >= 2:
-        findings.append(f"{label}: {streak} failed runs in a row")
     status = text(job.get("last_status"))
-    # A quota hold keeps last_status="error" and parks next_run_at; only quota_hold_until marks it.
-    hold = parse_time(job.get("quota_hold_until"))
-    held = active and hold is not None and hold > now
+    held = held_until(job, now)
     if held:
-        notes.append(f"{label}: held until {hold.isoformat()} — the provider usage window is closed")
+        notes.append(f"{label}: held until {held.isoformat()} — the provider usage window is closed")
+    if active and isinstance(streak, int) and not isinstance(streak, bool) and streak >= 2:
+        # The run that met the closed window counts too. An earlier failure of another kind still has its incident.
+        (notes if held else findings).append(f"{label}: {streak} failed runs in a row"
+                                             + (", the last one for the closed usage window" if held else ""))
     if judged and not (active and builtin_ran):
         # The built-in doctor makes these two checks, for active jobs only.
         finished = "" if active else " (the job is finished and will not run again by itself)"
@@ -806,8 +870,11 @@ def history_findings(job, incidents, delivery, queued, names, now, selected=Fals
     findings, notes, job_id = [], [], job_id_of(job)
     for item in incidents:
         if item["job_id"] == job_id:
-            findings.append(f"open incident {item['id']} — {job_id} \"{names.get(job_id, '?')}\": "
-                            f"{str(item['error'])[:120]} (silence it: hermes cron incidents ack {item['id']})")
+            opened = f"open incident {item['id']} — {job_id} \"{names.get(job_id, '?')}\": {str(item['error'])[:120]}"
+            if from_hold(job, item["error"], now):
+                notes.append(f"{opened} (the quota hold; the next good run closes it)")
+            else:
+                findings.append(f"{opened} (silence it: hermes cron incidents ack {item['id']})")
     outcome, claimed = delivery.get(job_id, (None, None))
     # analyse_job already explains a parked bot-chat delivery as a note.
     if last_run_counts(job, now, selected) and outcome in BAD_DELIVERY and not only_parked(job):
@@ -858,6 +925,28 @@ def builtin_doctor(enabled: bool, profile=None):
     if result.returncode != 0 and not (result.returncode == 1 and BUILTIN_FOUND in output.lower()):
         return {"ran": False, "failed": True, "reason": f"exit code {result.returncode}: {output[-300:]}"}
     return {"ran": True, "exit_code": result.returncode, "output": output}
+
+
+def builtin_verdict(output, jobs, now):
+    """(finding, note) for a built-in doctor that reported issues. It calls a quota hold and a cancelled run
+    "last run failed". Its verdict becomes a note only when those lines are all it counted."""
+    expected = []
+    for job in jobs:
+        reason, job_id = expected_stop(job, now), re.escape(job_id_of(job))
+        if reason and re.search(rf"(?m)^ *{job_id} .*\n +- last run failed: ", output):
+            expected.append(f"{tag(job)} — {reason}")
+    counted = BUILTIN_COUNT.search(output)
+    if expected and counted and int(counted.group(1)) == len(expected):
+        return None, ("the built-in `hermes cron doctor` reported only expected stops, not faults: "
+                      + "; ".join(expected))
+    remarks = []
+    if expected:
+        remarks.append(f"; its \"last run failed\" line is expected for {'; '.join(expected)}")
+    parked = [tag(job) for job in jobs if job_state(job) == "enabled" and only_parked(job)]
+    if parked:
+        remarks.append(f"; its \"not delivered\" line for {', '.join(parked)} is a bot-chat delivery parked on purpose")
+    return ("the built-in `hermes cron doctor` reported issues — see its output" + "".join(remarks)
+            + (", judge the rest" if remarks else "")), None
 
 
 def stamp_age(name, epoch, problem, now):
@@ -985,7 +1074,12 @@ def report(home: Path, selected: str | None, limit: int, use_builtin: bool, prof
         notes.append("no jobs.json yet — Hermes creates it with the first job")
     findings += store_health(home)
     shared, shared_problems, shared_remarks = shared_failures(home, now)
-    findings += [shared_finding(group, names) for group in shared] + shared_problems
+    for group in shared:
+        # One closed usage window holds every job of that provider: expected while it holds all of them.
+        members = [job for job in jobs if job_id_of(job) in group["jobs"]]
+        expected = len(members) == len(group["jobs"]) and all(from_hold(job, group["error"], now) for job in members)
+        (notes if expected else findings).append(shared_finding(group, names))
+    findings += shared_problems
     notes += shared_remarks
     findings += structure
     skipped = gateway_skips(jobs)
@@ -996,10 +1090,9 @@ def report(home: Path, selected: str | None, limit: int, use_builtin: bool, prof
     findings += job_findings
     notes += job_notes
     if builtin["ran"] and builtin["exit_code"] == 1:
-        parked = [tag(job) for job in jobs if job_state(job) == "enabled" and only_parked(job)]
-        expected = (f"; its \"not delivered\" line for {', '.join(parked)} is a bot-chat delivery parked on purpose, "
-                    "judge the rest") if parked else ""
-        findings.append(f"the built-in `hermes cron doctor` reported issues — see its output{expected}")
+        finding, note = builtin_verdict(builtin["output"], jobs, now)
+        findings += [finding] if finding else []
+        notes += [note] if note else []
     elif builtin.get("failed"):
         findings.append(f"the built-in `hermes cron doctor` failed ({builtin['reason']}) — check the Hermes "
                         "install and config; basic checks were done here")
@@ -1033,72 +1126,75 @@ def report(home: Path, selected: str | None, limit: int, use_builtin: bool, prof
     }, 1 if findings else 0
 
 
-def print_list(title, items, mark):
-    if items:
-        print(f"\n== {title} ==")
-        for item in items:
-            print(f"  {mark} {item}")
-
-
-def print_human(data):
+def human_lines(data):
+    """The report as lines; main() prints each through visible()."""
+    yield f"profile {data['profile']} ({data['profile_source']}): {data['home']}"
     if "error" in data:
-        print(f"🔴 {data['error']}")
+        yield f"🔴 {data['error']}"
         return
+    yield ""
     if "scheduler" in data:
         scheduler = data["scheduler"]
-        print("== Scheduler ==")
+        yield "== Scheduler =="
         pid = f", PID {scheduler['heartbeat_pid']}" if scheduler["heartbeat_pid"] else ""
-        print(f"  heartbeat: {describe_age(scheduler['heartbeat_age_seconds'])}{pid}")
-        print(f"  successful tick: {describe_age(scheduler['success_age_seconds'])}")
+        yield f"  heartbeat: {describe_age(scheduler['heartbeat_age_seconds'])}{pid}"
+        yield f"  successful tick: {describe_age(scheduler['success_age_seconds'])}"
         builtin = data["builtin"]
-        print("\n== Built-in hermes cron doctor ==")
+        yield ""
+        yield "== Built-in hermes cron doctor =="
         if builtin["ran"]:
             for line in builtin["output"].splitlines() or ["(empty output)"]:
-                print(f"  {line}")
+                yield f"  | {line}"
         else:
-            print(f"  {'failed' if builtin.get('failed') else 'not run'}: {builtin['reason']}")
+            yield f"  {'failed' if builtin.get('failed') else 'not run'}: {builtin['reason']}"
         summary = data["summary"]
-        print("\n== Jobs ==")
-        print("  " + " · ".join([f"{summary['total']} total"]
+        yield ""
+        yield "== Jobs =="
+        yield ("  " + " · ".join([f"{summary['total']} total"]
                                 + [f"{summary[state]} {state}" for state in STATE_ORDER if summary[state]]))
         for job in data["jobs"]:
-            print(f"  {job['state']:<11} {job['id'] or '?':<14} {job['name'] or '?'} · next: {job['next_run_at'] or '—'}")
-        print("\n== Findings ==")
+            yield f"  {job['state']:<11} {job['id'] or '?':<14} {job['name'] or '?'} · next: {job['next_run_at'] or '—'}"
+        yield ""
+        yield "== Findings =="
         for item in data["findings"] or ["none"]:
-            print(f"  {'🔴' if item != 'none' else '✅'} {item}")
-        print_list("Notes", data["notes"], "ℹ️")
+            yield f"  {'🔴' if item != 'none' else '✅'} {item}"
+        if data["notes"]:
+            yield ""
+            yield "== Notes =="
+            for item in data["notes"]:
+                yield f"  ℹ️ {item}"
         return
     for detail in data["jobs"]:
         job = detail["job"]
-        print(f"== {job.get('id')} \"{job.get('name')}\" ==")
-        print(f"  state: {detail['derived_state']} (enabled={job.get('enabled', True)}, state={job.get('state')})")
-        print(f"  schedule: {job.get('schedule_display') or job.get('schedule')}")
-        print(f"  next run: {job.get('next_run_at') or '—'} · last run: {job.get('last_run_at') or '—'}")
-        print(f"  delivery: {job.get('deliver') or 'origin'}"
+        yield f"== {job.get('id')} \"{job.get('name')}\" =="
+        yield f"  state: {detail['derived_state']} (enabled={job.get('enabled', True)}, state={job.get('state')})"
+        yield f"  schedule: {job.get('schedule_display') or job.get('schedule')}"
+        yield f"  next run: {job.get('next_run_at') or '—'} · last run: {job.get('last_run_at') or '—'}"
+        yield (f"  delivery: {job.get('deliver') or 'origin'}"
               + (f" · failures: {job['failure_deliver']}" if job.get("failure_deliver") else ""))
         model = "not used (no_agent)" if job.get("no_agent") else detail["pinned"]
-        print(f"  model: {model or 'cron.model, else the main model, at fire time'}")
-        print(f"  tools: {tools_of(job)}")
+        yield f"  model: {model or 'cron.model, else the main model, at fire time'}"
+        yield f"  tools: {tools_of(job)}"
         modes = [name for name, on in (("no_agent", job.get("no_agent")), ("script", job.get("script")),
                                        ("monitor", job.get("monitor_script") or job.get("monitor_url")),
                                        ("context_from", job.get("context_from"))) if on]
-        print(f"  mode: {', '.join(modes) or 'LLM'}")
-        print(f"  last status: {job.get('last_status') or '—'}"
+        yield f"  mode: {', '.join(modes) or 'LLM'}"
+        yield (f"  last status: {job.get('last_status') or '—'}"
               + (f" — {job['last_error']}" if job.get("last_error") else ""))
         failure = job.get("last_failure")
         if isinstance(failure, dict) and failure.get("detail"):
-            print(f"  last failure: {failure.get('at') or '?'} — {str(failure['detail'])[:160]}")
+            yield f"  last failure: {failure.get('at') or '?'} — {str(failure['detail'])[:160]}"
         for entry in detail["runs"]:
             outcome = f" · delivery: {entry['delivery_outcome']}" if entry["delivery_outcome"] else ""
-            print(f"  {entry['claimed_at']} {entry['status']}{outcome} {entry['error']}".rstrip())
+            yield f"  {entry['claimed_at']} {entry['status']}{outcome} {entry['error']}".rstrip()
         for item in detail["findings"] or ["no findings"]:
-            print(f"  {'🔴' if detail['findings'] else '✅'} {item}")
+            yield f"  {'🔴' if detail['findings'] else '✅'} {item}"
         for item in detail["notes"]:
-            print(f"  ℹ️ {item}")
+            yield f"  ℹ️ {item}"
     for item in data.get("history_problems", []):
-        print(f"🔴 {item}")
+        yield f"🔴 {item}"
     for item in data.get("history_notes", []):
-        print(f"ℹ️ {item}")
+        yield f"ℹ️ {item}"
 
 
 class Parser(argparse.ArgumentParser):
@@ -1125,23 +1221,28 @@ def main():
         value = getattr(args, name)
         if value is not None and not value.strip():
             parser.error(f"--{name} must not be empty")
-    home, profile = hermes_home(), None
-    if args.profile is not None:
-        # Same rules as Hermes: lowercase id, `default` is the root home; both resolve from the root
-        # home, so HERMES_HOME pointing at another profile does not change the target.
-        profile = args.profile.strip().lower()
-        home = default_home(home)
-        if profile != "default":
-            if not PROFILE_NAME.fullmatch(profile):
-                parser.error(f"invalid profile name: {args.profile!r}")
-            home = home / "profiles" / profile
-            if not home.is_dir():
-                parser.error(f"profile not found: {home}")
-    data, code = report(home, args.job, args.runs, not args.no_builtin, profile)
-    if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
-    else:
-        print_human(data)
+    home, profile, source, problem = select_home(args.profile)
+    if problem and source == "--profile":
+        parser.error(problem)
+    # Inside a profile directory a bare `hermes` stays there; anywhere else the profile is named to the
+    # built-in doctor, so that both read one home.
+    passed = None if source == "HERMES_HOME" and home.parent.name == "profiles" else profile
+    chosen = {"home": str(home), "profile": profile, "profile_source": source}
+    try:
+        if problem:
+            data, code = {"ok": False, "error": f"{problem} — the active profile (`hermes profile use`); Hermes refuses "
+                          "every command until `hermes profile use default`. --profile default checks the root home"}, 2
+        else:
+            data, code = report(home, args.job, args.runs, not args.no_builtin, passed)
+        data = {**chosen, **data}
+        output = (json.dumps(data, ensure_ascii=False, indent=2, default=str) if args.json
+                  else "\n".join(visible(line) for line in human_lines(data)))
+    except RecursionError:
+        code, error = 2, f"cannot read {home / 'cron' / 'jobs.json'}: nested too deeply"
+        data = {**chosen, "ok": False, "error": error}
+        output = (json.dumps(data, ensure_ascii=False, indent=2) if args.json
+                  else "\n".join(visible(line) for line in human_lines(data)))
+    print(output)
     return code
 
 
