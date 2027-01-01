@@ -1,6 +1,6 @@
 # Hermes Cron Reference
 
-Upstream Hermes Agent behaviour, checked against the source of 1.1.0 (cron engine, CLI and agent tool). A
+Upstream Hermes Agent behaviour, checked against the source of 1.1.2 (cron engine, CLI and agent tool). A
 version in brackets is the release that brought the behaviour; the oldest supported one is 0.21.5. Local GitOps layers, chat routing and extra
 fields belong in a separate profile skill, not here. On another version, check flags with
 `hermes cron <command> --help`.

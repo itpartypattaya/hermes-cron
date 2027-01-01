@@ -211,7 +211,7 @@ profile default (default): /home/me/.hermes
 
 ## Compatibility
 
-Hermes Agent 0.21.5 or newer, checked against the source of 1.1.0. The doctor needs Python 3.9+ and is tested on
+Hermes Agent 0.21.5 or newer, checked against the source of 1.1.2. The doctor needs Python 3.9+ and is tested on
 Linux and Windows.
 
 - `in 30m` is one-shot; `30m` and `every 30m` repeat; `every monday 9am` and `weekdays at 9am` become
