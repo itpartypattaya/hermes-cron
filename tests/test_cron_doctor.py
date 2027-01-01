@@ -66,7 +66,9 @@ class CronDoctorTests(unittest.TestCase):
         if heartbeat is not False:
             self.stamp("ticker_heartbeat", heartbeat or f"{now} {os.getpid()}")
             self.stamp("ticker_last_success", str(now))
-        env = os.environ | {"HERMES_HOME": str(self.home)} | (environment or {})
+        # The suite may run in the terminal of a supervised gateway, whose own marks choose the home.
+        clean = {name: value for name, value in os.environ.items() if not name.startswith("HERMES_")}
+        env = clean | {"HERMES_HOME": str(self.home)} | (environment or {})
         if "HERMES_BIN" not in (environment or {}):
             arguments = ("--no-builtin", *arguments)
         return subprocess.run([sys.executable, str(SCRIPT), *arguments], env=env, text=True,
@@ -320,8 +322,10 @@ class CronDoctorTests(unittest.TestCase):
         self.write_jobs([job()])
         files = sorted((self.home / "cron").iterdir())
         before = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
-        self.run_doctor([], heartbeat=False, write=False)
-        self.run_doctor([], "--job", "daily", heartbeat=False, write=False)
+        for arguments in ((), ("--job", "daily")):
+            result, data = self.payload([], *arguments, heartbeat=False, write=False)
+            self.assertIn("Daily summary", result.stdout)  # both did read the store
+            self.assertEqual(data.get("history_problems", []), [])
         after = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((self.home / "cron").iterdir())}
         self.assertEqual(before, after)
 
@@ -554,6 +558,11 @@ class CronDoctorTests(unittest.TestCase):
         notes = " ".join(data["notes"])
         self.assertIn("lobby", notes)
         self.assertNotIn('dm "', notes)
+        # Made in a topic, a Telegram or Slack job without a thread goes to that topic (cron/scheduler_delivery.py).
+        for chat_id, thread, warned in (("-1001", "7", False), (-1001, 7, False), ("-1001", None, True), ("-1002", "7", True)):
+            lobby["origin"] = {"platform": "telegram", "chat_id": chat_id, "thread_id": thread}
+            _, data = self.payload([direct, threaded, lobby])
+            self.assertEqual("general feed" in " ".join(data["notes"]), warned, lobby["origin"])
 
     def test_pinned_model_is_note(self):
         _, data = self.payload([job(model="model-x", provider="provider-y")])
@@ -778,12 +787,30 @@ class CronDoctorTests(unittest.TestCase):
     def profile_home(self, name="work"):
         home = self.home / "profiles" / name
         (home / "cron").mkdir(parents=True)
+        (home / "config.yaml").write_text("", encoding="utf-8")  # one of the files that make it a profile for Hermes
         (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [job(id=f"{name}-job", name=f"{name} job")]}),
                                                  encoding="utf-8")
         now = time.time()
         (home / "cron" / "ticker_heartbeat").write_text(f"{now} {os.getpid()}", encoding="utf-8")
         (home / "cron" / "ticker_last_success").write_text(str(now), encoding="utf-8")
         return home
+
+    def test_what_is_left_of_a_deleted_profile_is_no_profile(self):
+        """A late heartbeat brings back the folder of a deleted profile. Hermes refuses every command while such a
+        profile is the active one (hermes_constants.py, named_profile_is_live): "all fine" would be false."""
+        home = self.profile_home()
+        (self.home / "active_profile").write_text("work", encoding="utf-8")
+        self.assertEqual(self.payload([job()])[0].returncode, 0)
+        tombstone = self.home / "profiles" / ".deleted" / "work"
+        tombstone.parent.mkdir()
+        tombstone.write_bytes(b"deleted\n")
+        self.assertEqual(self.payload([job()])[0].returncode, 2)
+        tombstone.unlink()
+        (home / "config.yaml").unlink()
+        result, data = self.payload([job()])
+        self.assertEqual(result.returncode, 2, data)
+        self.assertIn("hermes profile use default", data["error"])
+        self.assertEqual(self.run_doctor([job()], "--profile", "work").returncode, 3)
 
     def test_profile_reads_its_own_store(self):
         self.profile_home()
@@ -1446,6 +1473,83 @@ sys.exit(1)
             self.assertEqual(result.returncode, code, data["findings"])
             (self.home / "cron" / "executions.db").unlink()
 
+    def rerun(self, key, at, **overrides):
+        """A job as Hermes stores it while a re-run is planned: `unreachable_retry` of a recurring job (0.21.6+),
+        `oneshot_retry` of a one-time job that may run late (after 1.1.2), which moves its own time as well."""
+        fields = dict(last_status="error", last_error="APIConnectionError: Connection error.", next_run_at=at)
+        if key == "oneshot_retry":
+            fields.update(schedule={"kind": "once", "run_at": at, "display": "once"}, catch_up=True,
+                          repeat={"times": 1, "completed": 0}, oneshot_retry={"attempt": 2, "at": at})
+        else:
+            fields[key] = {"attempt": 2, "at": at, "expr": "0 9 * * 1-5", "cause": "model_unreachable"}
+        return job(**{**fields, **overrides})
+
+    def test_planned_rerun_is_named_next_to_the_failure(self):
+        """Hermes holds the failure notice back while it re-runs the job itself. Whoever looks meanwhile sees a
+        failed job and would start it by hand. The failure stays a finding: nobody knows yet how it ends."""
+        at = datetime_iso(600)
+        for key in ("unreachable_retry", "oneshot_retry"):
+            result, data = self.payload([self.rerun(key, at)])
+            self.assertEqual(result.returncode, 1, key)
+            self.assertIn("Connection error", " ".join(data["findings"]))
+            self.assertIn(f"runs it again by itself at {at} (re-run 2)", " ".join(data["notes"]), key)
+            self.assertIn("runs it again by itself", self.run_doctor([self.rerun(key, at)], "--job", "daily").stdout)
+
+    def test_run_that_was_lost_is_a_finding(self):
+        """The gateway died in the middle of a run: Hermes books it as `unknown` and leaves the job as the run before
+        it did. Nobody got the result, and what the run had done by then nobody knows."""
+        lost = ("e2", "daily", "unknown", datetime_iso(-600), datetime_iso(-600), datetime_iso(-300),
+                "Scheduler restarted after this execution's owner exited", None)
+        before, after = datetime_iso(-86_400), datetime_iso(-60)
+        for run, overrides, expected in (
+                (lost, {"last_run_at": before}, 1),
+                (lost, {"last_run_at": None}, 1),
+                (lost, {"last_run_at": after}, 0),                                       # a later run has ended
+                ((*lost[:-1], "delivered"), {"last_run_at": before}, 0),                 # its result came
+                (lost, {"last_run_at": before, "enabled": False, "state": "paused", "paused_at": after}, 0)):
+            (self.home / "cron" / "executions.db").unlink(missing_ok=True)
+            self.executions_db(rows=[("e1", "daily", "completed", before, before, before, "", "delivered"), run])
+            for arguments in ((), ("--job", "daily")):
+                result, data = self.payload([job(**overrides)], *arguments)
+                self.assertEqual(result.returncode, expected, (run, overrides, arguments, data))
+                self.assertEqual("has no result" in result.stdout, bool(expected), (run, overrides, arguments))
+
+    def test_only_an_error_is_excused_by_a_quota_hold(self):
+        """A run by hand during a hold may be refused for a missing key: that stays when the window opens."""
+        result, data = self.payload([self.held(last_status="blocked_config", last_error="no API key for provider-y")])
+        self.assertEqual(result.returncode, 1, data)
+        self.assertIn("no API key for provider-y", " ".join(data["findings"]))
+
+    def test_unverified_delivery_shows_without_the_builtin_doctor(self):
+        for value in (["slack:123"], "slack:123"):
+            result, data = self.payload([job(last_delivery_unverified=value)])
+            self.assertEqual(result.returncode, 1, data)
+            self.assertIn("slack:123", " ".join(data["findings"]))
+        self.assertEqual(self.payload([job(last_delivery_unverified=None)])[0].returncode, 0)
+
+    def test_rerun_note_claims_no_cause(self):
+        """A run by hand that fails for a reason of its own leaves the planned re-run in place (after 1.1.2,
+        cron/unreachable_retry.py, keep_retry): the re-run comes, but the last error is not why."""
+        at = datetime_iso(600)
+        _, data = self.payload([self.rerun("unreachable_retry", at, last_error="KeyError: 'feed'",
+                                           unreachable_retry={"at": at, "expr": "0 9 * * 1-5"})])
+        notes = " ".join(data["notes"])
+        self.assertIn(f"runs it again by itself at {at}", notes)
+        self.assertNotIn("did not reach", notes)
+        self.assertNotIn("None", notes)
+        self.assertIn("KeyError: 'feed'", " ".join(data["findings"]))
+
+    def test_rerun_that_is_not_coming_is_not_promised(self):
+        past, soon = datetime_iso(-60), datetime_iso(600)
+        for broken in (self.rerun("unreachable_retry", past),                              # its time has passed
+                       self.rerun("unreachable_retry", soon, next_run_at=datetime_iso(60)),  # the schedule moved on
+                       self.rerun("unreachable_retry", soon, enabled=False, state="paused", paused_at=past),
+                       self.rerun("unreachable_retry", soon, unreachable_retry="2"),
+                       self.rerun("unreachable_retry", soon, unreachable_retry={"attempt": 2, "at": None}),
+                       self.rerun("unreachable_retry", soon, unreachable_retry={"attempt": [], "at": 5})):
+            result, data = self.payload([broken])
+            self.assertNotIn("by itself at", " ".join(data["notes"]), broken)
+
     # --- hostile text and damaged files -------------------------------------------------------------
 
     def test_control_characters_cannot_forge_the_report(self):
@@ -1465,6 +1569,18 @@ sys.exit(1)
             self.assertLessEqual(lines.count("== Findings =="), 1)
             self.assertNotIn("  ✅ none", lines)
             self.assertIn("\\x1b[2J\\r\\n", result.stdout)
+
+    def test_half_a_character_or_an_odd_pid_ends_no_report(self):
+        """JSON may hold one half of an emoji cut in two, and a damaged stamp may hold a digit that is no number."""
+        cut = job(name="news \ud83d", last_status="error", last_error="bad \ud83d")
+        for arguments in ((), ("--job", "daily"), ("--json",), ("--job", "daily", "--json")):
+            result = self.run_doctor([cut], *arguments)
+            self.assertEqual((result.returncode, result.stderr), (1, ""), arguments)
+            self.assertIn("bad \\ud83d", result.stdout)
+        self.assertEqual(self.payload([cut])[1]["jobs"][0]["name"], "news \ud83d")
+        for pid in ("\u00b2", "9" * 5000, "-1"):
+            result, data = self.payload([job()], heartbeat=f"{time.time()} {pid}")
+            self.assertEqual(result.returncode, 0, data)
 
     def test_deeply_nested_jobs_file_is_exit_two_not_traceback(self):
         """Each Python has its own depth limits, and writing JSON fails earlier than reading it: a depth that

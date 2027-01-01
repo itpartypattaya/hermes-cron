@@ -50,7 +50,7 @@ that root on to the profile chosen with `hermes profile use`. Its first line nam
 directory: make sure that it is the one you mean, and pass `--profile <name>` (`default` for the root) if not.
 
 It runs the built-in `hermes cron doctor` and adds what that check does not cover: ticker stamps and
-the last tick error,
+the last tick error, a run that was lost before its result was recorded, a re-run Hermes has planned itself,
 disabled, malformed and half-paused jobs, a schedule without its expression, interval or time, a finished
 one-shot whose run failed or did not arrive (for a day; with `--job` always), failure streaks, the delivery
 outcome of each job's latest
@@ -59,8 +59,9 @@ models, a cron store that cannot be written or is almost full, the last failure 
 recovered since, a pause Hermes set itself after an unverified fire, agent jobs a headless tick
 skipped for want of a ready gateway (reported once), a delivery still `queued` an hour later, a
 bot-chat delivery parked until its target profile can take it and a `script` that is a command line. The
-doctor never runs, edits or removes a job; the built-in check it calls loads `jobs.json` through Hermes, which may repair malformed
-entries — `--no-builtin` skips it. Either way SQLite may create the `-shm` and `-wal` files next to
+doctor never runs, edits or removes a job. The built-in check it calls is a `hermes` command like any other: it may repair
+malformed entries of `jobs.json`, create `executions.db` or `spread_salt` when they are missing and, on Windows, restore
+Hermes' own launcher; `--no-builtin` skips it. Either way SQLite may create the `-shm` and `-wal` files next to
 `executions.db`, as for any reader of it. Exit codes: `0` no fault found, `1` findings (also for `--job`),
 `2` no cron directory, an unreadable `jobs.json` or an active profile that is gone, `3` bad arguments or an unknown job. `0` is not a proof of
 delivery: see Verification. A new install without `jobs.json` has zero jobs, which is not a fault.
@@ -115,10 +116,19 @@ Read the answer before you say anything is scheduled:
   `terminal`, no edit of `jobs.json`. Offer it again only if the person asks.
 - `tell_user` — saved without a card. Pass that line on, with its undo command if it has one.
 
+**The card does not guard the audience.** Hermes counts a home channel as the person's own chat, even when it is a
+group: `deliver: telegram`, or `origin` for a job without a chat of its own, may go there without a card. Find out which
+chat it is before you create the job, and name it in your answer.
+
 Before you call the tool, tell the person that a card will come and why, for example because the job runs a script.
 Yolo and `approvals.mode: off` do not remove the cards. `cron.proactive: false` does not either: it only
 stops you from proposing jobs on your own. Where nobody can answer (`hermes chat -q`, the API server, kanban
 workers), jobs are saved at once.
+
+**A card that you did not cause.** Since 1.1.2 Hermes itself may ask, under your reply, whether to repeat the task you
+have just finished ("you just had this done once"). So far that is a test on some new installs, in the CLI, TUI and
+Desktop only. The job exists only if the person allowed it: call `list` before you create one for the same task, and do
+not suggest a task again whose offer they turned down. `cron.proactive: false` stops these offers.
 
 ## Procedure
 
@@ -130,7 +140,8 @@ workers), jobs are saved at once.
 4. Write a self-contained `prompt`: a cron session has no chat history and cannot ask questions.
    Ask the model to "write the summary", not to "send" it — the scheduler delivers the final reply.
 5. Set `deliver` deliberately. Omitted means the chat where the job was created (`origin`), not the
-   person the text is for. Explicit form: `platform:chat_id:thread_id`; also `local`, `all`, or
+   person the text is for; from the CLI or TUI, which are no chat, it means `local`: saved, sent to nobody. A bare
+   platform name (`telegram`) and `origin` without a chat go to a home channel. Explicit form: `platform:chat_id:thread_id`; also `local`, `all`, or
    several targets separated by commas. Since 0.23.6 the default for an agent job created in a Desktop or
    Web chat (not Bot Chat) is `inbox`: the run waits unread in the app's Inbox, nothing is sent to a
    messenger. Route failure notices with `failure_deliver`.
@@ -163,6 +174,13 @@ workers), jobs are saved at once.
 - **`cron run` in `hermes console` could resume the job.** Up to 0.23.4 the console's `cron run <id>`
   cleared the pause before it ran; since 0.23.5 it refuses a paused job, like `hermes cron run`, `/cron run`
   and the tool. Resume deliberately, then run.
+- **`run` on a paused job runs nothing and usually looks like success.** `hermes cron run` prints `Triggered job` and
+  exits with `0`, the tool answers `success: true`. Read on: `Job is paused/disabled; resume it before running.` on the
+  last line, `executed: false` with `execution_skipped` under `job` in the tool's answer.
+- **"Run it once" is not "switch it on".** `resume` brings the whole schedule back, and a slot missed during the pause
+  may fire at once: a `run` after it makes a second report. For one run of a paused job ask whether the schedule may
+  come back; resume, look at `hermes cron runs <id>`, run only if nothing has started, then pause again if it was to
+  stay paused.
 - **No date-based resume for recurring jobs.** `resume --at` and `--run-now` re-arm one-shots only.
 - **Cron sessions cannot schedule.** The `cronjob` toolset is off inside cron runs
   (`cron.allow_agent_scheduling: false`); `messaging` and `clarify` are always off. A cron run that
@@ -208,6 +226,13 @@ workers), jobs are saved at once.
   records the run as failed. A future `quota_hold_until` next to `last_status=error` is a quota hold,
   not a bug. The built-in check still calls it and a `cancelled` run "last run failed"; the doctor turns that
   into a note when nothing else was reported.
+- **A failed run may come back by itself.** When a recurring job never reached its model, Hermes may run it again after 5,
+  15 and 30 minutes and send no failure notice meanwhile. After 1.1.2 that covers a provider that answers only with server
+  errors, overload or timeouts too, and one-time jobs that may run late (`catch_up`). Not every such job gets a re-run:
+  the doctor names the planned time. If it does, do not run the job by hand before it; if it does not, none is coming.
+- **A lost run leaves no trace on the job.** When the process of a run dies, the job keeps the status of the run before
+  it. The doctor reports "the latest run has no result": find out what it had already sent or changed before you run it
+  again.
 - **A parked bot-chat delivery is not lost.** When the target profile's gateway is down (since 1.0.0 also
   when it is too busy to take the message), Hermes parks a `bot-chat:<profile>` output and hands it over
   once. Meanwhile the run is `delivery_queued`, with the receipt in `last_delivery_queued`; the reason reads
@@ -235,8 +260,9 @@ no fault. To confirm a change, compare the state, schedule, delivery target and 
 what was asked. To confirm that a result arrived, find that run by its time in the list and read its status
 and `delivery:`:
 
-- `completed` with `delivered` — the target accepted the result (with `--json`, a filled
-  `job.last_delivery_unverified` means the platform gave no evidence: look in the chat);
+- `completed` with `delivered` — the target accepted the result. "Last delivery unverified", or a filled
+  `job.last_delivery_unverified`, means that the platform gave no evidence: look in the chat. It speaks of the latest
+  delivery only, so its absence proves nothing about an earlier run;
 - `suppressed` — intended silence or `local`; `queued` — not there yet, check again later;
 - `failed` or `not_configured` — it did not arrive. On 1.0.8+ `hermes cron runs <id>` tells a refusal from a
   send that was cut off and may have arrived: do not resend the latter blindly;

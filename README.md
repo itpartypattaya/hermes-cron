@@ -156,10 +156,13 @@ skill is installed. The doctor runs the built-in `hermes cron doctor` when the C
 - a quota hold and a run cancelled on request, as notes. The built-in check calls both "last run failed" and
   exits with 1; that verdict becomes a note only when it counted nothing else. The failure streak and the open
   incident of a hold are notes until it ends, an incident with another error is not;
-- a `script` that is a shell command line (`echo hi`), which 0.22.4+ refuses on create and update.
+- a `script` that is a shell command line (`echo hi`), which 0.22.4+ refuses on create and update;
+- a re-run Hermes has planned after a run that never reached its model, with its time, as a note next to the
+  failure: the failure notice may wait for it;
+- a run that was lost: its process ended before the result was recorded, and the job still shows the run before it.
 
 Without the CLI, and always for `--job`, it performs the basic checks itself: failed last run, undelivered
-result, a missing or overdue `next_run_at` (a job's `jitter_seconds` is allowed for), a failed dispatch, a
+or unverified result, a missing or overdue `next_run_at` (a job's `jitter_seconds` is allowed for), a failed dispatch, a
 script outside the scripts directory or missing (with a hint when it is a command line), a working directory
 that is missing or is not a directory. A built-in doctor that crashes, does not start or does not answer in two
 minutes is a finding, and the basic checks run here instead. So is a run history that exists but cannot be
@@ -198,10 +201,12 @@ profile default (default): /home/me/.hermes
 
 - Read-only. The doctor never ticks, runs, edits or removes a job.
 - No network access and no API keys. The only subprocess is the local `hermes cron doctor`, started
-  as an argument list without a shell. Hermes' own job loader, like every scheduler tick, may repair
-  malformed entries in `jobs.json`.
-- It reads `~/.hermes/cron/jobs.json`, the ticker stamps and `executions.db` (opened read-only). It
-  changes none of them and does not read the gateway's admission journals or parked deliveries. Like any
+  as an argument list without a shell. That command is Hermes code and does what every `hermes` command may do:
+  repair malformed entries in `jobs.json`, create `executions.db` or `cron/spread_salt` when they are missing,
+  and on Windows restore Hermes' own launcher. `--no-builtin` leaves it out.
+- It prints the errors Hermes has stored, so what a failed script wrote may be in the report.
+- It reads `~/.hermes/cron/jobs.json`, the ticker stamps, `executions.db` (opened read-only) and
+  `active_profile`. It changes none of them and does not read the gateway's admission journals or parked deliveries. Like any
   SQLite reader of a WAL database it may create the `-shm`/`-wal` files Hermes itself uses; without
   write access to `cron/` it reads the main file without locks and says so in its notes. A database
   that is locked by a writer is reported as unreadable, not read around.
@@ -228,7 +233,7 @@ Linux and Windows.
   scheduler runs only `no_agent` jobs while no gateway is ready, and a fire Hermes cannot verify pauses
   the job until it is reconciled;
 - since 0.22.4 `script` must be a file under `scripts/`; a command line is refused;
-- since 0.22.6 a manual run is an extra fire (it spends neither the next slot nor a `repeat` count),
+- since 0.22.6 a manual run is an extra fire (it spends neither a future slot nor a `repeat` count),
   `hermes cron cancel` stops a live run, a job can carry its own `timezone`, `catch_up` and
   `grace_minutes`, and skipped slots are booked as `missed` runs, which the doctor does not count as
   failures;
@@ -239,7 +244,12 @@ Linux and Windows.
 - since 1.0.8 `jitter_seconds` starts a cron slot up to an hour late on purpose;
 - since 1.1.0 a job the agent creates, changes or resumes may need the person's answer on a card first. The skill
   tells the agent how to read a proposed or declined job and not to go around the card through the CLI;
-- since 1.1.0 a job the agent creates without naming toolsets, and that only messages the person, gets read-only tools.
+- since 1.1.0 a job the agent creates without naming toolsets, and that only messages the person, gets read-only tools;
+- since 1.1.2 Hermes may itself offer to repeat a task it has just finished (CLI, TUI, Desktop; a test so far). The skill
+  tells the agent where such a job comes from and not to suggest a declined one again.
+
+What the core's main branch has beyond 1.1.2 is described too and marked "after 1.1.2": re-runs after a provider outage and
+of one-time jobs, a longer history for rare jobs, and a shorter answer of the tool about a failed script.
 
 On an older Hermes, check flags with `hermes cron create --help` before following the examples.
 
