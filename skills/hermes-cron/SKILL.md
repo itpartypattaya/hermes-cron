@@ -1,10 +1,10 @@
 ---
 name: hermes-cron
 description: Create, change, pause and debug Hermes cron jobs.
-version: 1.6.0
+version: 1.6.1
 author: "Anton Vaskov (itpartypattaya), https://t.me/passone"
 license: MIT
-compatibility: Hermes Agent >= 0.21.5 (checked against 1.1.0)
+compatibility: Hermes Agent >= 0.21.5 (checked against 1.1.2)
 allowed-tools: cronjob_manage terminal read_file
 tags: [cron, scheduler, reminders, watchdogs, ops]
 ---
@@ -44,8 +44,10 @@ python3 "${HERMES_SKILL_DIR}/scripts/cron-doctor.py" --no-builtin  # skip the bu
 python3 "${HERMES_SKILL_DIR}/scripts/cron-doctor.py" --profile <name>  # a named profile's jobs
 ```
 
-On Windows use `python` (or `py -3`) instead of `python3`. The doctor finds the Hermes home by the same
-rule as Hermes: `HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` elsewhere.
+On Windows use `python` (or `py -3`) instead of `python3`. The doctor checks the home that a bare `hermes`
+command would use: `HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` elsewhere, and from
+that root on to the profile chosen with `hermes profile use`. Its first line names the profile and the
+directory: make sure that it is the one you mean, and pass `--profile <name>` (`default` for the root) if not.
 
 It runs the built-in `hermes cron doctor` and adds what that check does not cover: ticker stamps and
 the last tick error,
@@ -60,7 +62,7 @@ bot-chat delivery parked until its target profile can take it and a `script` tha
 doctor never runs, edits or removes a job; the built-in check it calls loads `jobs.json` through Hermes, which may repair malformed
 entries — `--no-builtin` skips it. Either way SQLite may create the `-shm` and `-wal` files next to
 `executions.db`, as for any reader of it. Exit codes: `0` no fault found, `1` findings (also for `--job`),
-`2` no cron directory or an unreadable `jobs.json`, `3` bad arguments or an unknown job. `0` is not a proof of
+`2` no cron directory, an unreadable `jobs.json` or an active profile that is gone, `3` bad arguments or an unknown job. `0` is not a proof of
 delivery: see Verification. A new install without `jobs.json` has zero jobs, which is not a fault.
 
 ## Quick Reference
@@ -204,7 +206,8 @@ workers), jobs are saved at once.
   `hermes cron incidents ack <id>` silences one. Since 1.0.0 a refused delivery opens an incident too; a good
   run does not close it, only the next delivery that arrives does. `[CRON_FAILURE]` on the first line of a reply
   records the run as failed. A future `quota_hold_until` next to `last_status=error` is a quota hold,
-  not a bug.
+  not a bug. The built-in check still calls it and a `cancelled` run "last run failed"; the doctor turns that
+  into a note when nothing else was reported.
 - **A parked bot-chat delivery is not lost.** When the target profile's gateway is down (since 1.0.0 also
   when it is too busy to take the message), Hermes parks a `bot-chat:<profile>` output and hands it over
   once. Meanwhile the run is `delivery_queued`, with the receipt in `last_delivery_queued`; the reason reads

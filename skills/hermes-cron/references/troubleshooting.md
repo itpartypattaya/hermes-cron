@@ -22,7 +22,8 @@ there means the scheduler skipped those slots (downtime past the catch-up window
 `last_error` read; do not resume it blindly. `last_status=blocked_config` means preflight found no provider
 key, skill or delivery platform; no LLM call was made and one alert was sent. `last_status=error` with a
 future `quota_hold_until` means the provider reported an exhausted quota and Hermes postponed the run until
-it recovers — not a bug.
+it recovers — not a bug. Until then its failure streak, its open incident and the "last run failed" of the
+built-in check are notes in the doctor; an incident with another error stays a finding.
 
 **The agent said "scheduled", but there is no such job.** Since 1.1.0 the agent's own new jobs and changes may wait
 for a consent card. `proposed: true` in the tool's answer means that the job was only suggested, `declined: true` that
@@ -74,7 +75,8 @@ removes a stored `[]`, so to get the default set back, recreate the job.
 disappears after the next good tick.
 
 **The job is not in the list at all.** In a named profile jobs live in `~/.hermes/profiles/<name>/cron/`.
-Run `hermes -p <name> cron list` and `cron-doctor.py --profile <name>`.
+Run `hermes -p <name> cron list` and `cron-doctor.py --profile <name>`. After `hermes profile use <name>` both
+commands go to that profile without the flag; the doctor's first line says which one it read.
 
 **A run stopped half way with a loop warning.** The unattended loop guardrail ended it: one tool failed 8
 times (before 0.23.6 also after 5 identical calls). Read the run output, fix the failing call or the prompt,

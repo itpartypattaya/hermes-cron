@@ -1,6 +1,6 @@
 # Hermes Cron Reference
 
-Upstream Hermes Agent behaviour, checked against the source of 1.1.0 (cron engine, CLI and agent tool). A
+Upstream Hermes Agent behaviour, checked against the source of 1.1.2 (cron engine, CLI and agent tool). A
 version in brackets is the release that brought the behaviour; the oldest supported one is 0.21.5. Local GitOps layers, chat routing and extra
 fields belong in a separate profile skill, not here. On another version, check flags with
 `hermes cron <command> --help`.
@@ -152,7 +152,8 @@ where the job was created, not automatically the right audience.
 `delivery_failed` once the gateway drains it); `blocked_config` — preflight found no key,
 skill or delivery platform, no LLM call was made; `cancelled` — an operator stopped the run, which
 counts as neither a failure nor a success (0.22.6+). A quota hold and a gateway shutdown both store
-`error`: the hold adds `quota_hold_until`, the shutdown says so in `last_error`.
+`error`: the hold adds `quota_hold_until`, the shutdown says so in `last_error`. The built-in
+`hermes cron doctor` calls a quota hold and a `cancelled` run "last run failed"; neither is a fault.
 
 `state`: `scheduled`, `paused`, `completed` (a finished one-shot), `error` (the next run could not be
 computed — read `last_error`).
@@ -214,7 +215,11 @@ the global `fallback_providers` chain.
 ## Other mechanisms
 
 - **Home directory.** `HERMES_HOME`; without it `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` elsewhere,
-  with the value of `HERMES_DATA_DIR_SUFFIX` appended. The doctor follows the same rule.
+  with the value of `HERMES_DATA_DIR_SUFFIX` appended. `hermes profile use <name>` writes the name to
+  `active_profile` in that root, and every `hermes` command without `--profile` then goes to
+  `profiles/<name>/`, also when `HERMES_HOME` names the root. Not so when `HERMES_HOME` already names a profile
+  directory, nor in the terminal of a supervised gateway, which stays in its own home. A name whose profile is
+  gone stops every command until `hermes profile use default`. The doctor follows the same rule.
 - **Quota hold.** The provider says "retry after N s" and the whole chain is unavailable → `next_run_at`
   is parked until the window reopens; `quota_hold_until` holds that time and `last_status` stays `error`.
   Recurring jobs only; one alert on entering the hold.
